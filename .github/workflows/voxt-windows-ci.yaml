@@ -1,0 +1,37 @@
+name: Voxt Windows CI
+
+# The Voxt Go suite on a real Windows runner: the same packages Voxt CI
+# runs on Linux, plus the _windows.go leaves compiled and exercised. Runs
+# on the fork's Windows branches until it lands upstream with the port.
+
+on:
+  push:
+    branches: [win-beta-smoke]
+    paths:
+      - "Voxt/**"
+      - "!Voxt/**/*.md"
+      - ".github/workflows/voxt-windows-ci.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: Voxt
+
+jobs:
+  go:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: Voxt/go.mod
+          cache-dependency-path: Voxt/go.sum
+
+      - name: Go tests
+        shell: bash
+        run: CGO_ENABLED=0 go test -count=1 -timeout 25m ./...
