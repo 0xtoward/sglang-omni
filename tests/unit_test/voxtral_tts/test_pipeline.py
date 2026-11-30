@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from sglang.srt.utils.hf_transformers_utils import get_config
 
-from sglang_omni.models.registry import PIPELINE_CONFIG_REGISTRY
 from sglang_omni.models.voxtral_tts.acoustic_transformer import (
     FlowMatchingAudioTransformer,
 )
 from sglang_omni.models.voxtral_tts.audio_tokenizer import VoxtralTTSAudioTokenizer
-from sglang_omni.models.voxtral_tts.config import VoxtralTTSPipelineConfig
 from sglang_omni.models.voxtral_tts.io import VoxtralTTSState
 from sglang_omni.models.voxtral_tts.pipeline import stages
+from sglang_omni.models.voxtral_tts.pipeline.engine_builder import (
+    VOXTRAL_CONFIG_PARSER,
+    VoxtralTtsEngineBuilder,
+)
 from sglang_omni.models.voxtral_tts.request_builders import build_sglang_voxtral_request
 from sglang_omni.models.voxtral_tts.sglang_model import VoxtralSGLangTTSModel
 from sglang_omni.models.voxtral_tts.vocoder import (
@@ -28,35 +32,7 @@ from sglang_omni.models.voxtral_tts.vocoder import (
 )
 from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.scheduling.types import RequestOutput
-from sglang_omni.utils.audio_payload import audio_waveform_payload
 from tests.unit_test.fakes import FakeExecutionBridge
-from tests.unit_test.pipeline.helpers import build_compiled_process_topology
-
-
-def test_voxtral_tts_config_uses_current_stage_schema() -> None:
-    config = VoxtralTTSPipelineConfig(model_path="model")
-    assert [stage.name for stage in config.stages] == [
-        "preprocessing",
-        "tts_generation",
-        "vocoder",
-    ]
-    assert config.terminal_stages == ["vocoder"]
-    assert config.gpu_placement == {"tts_generation": 0, "vocoder": 0}
-    assert config.stages[1].factory.device is None
-    assert config.stages[2].factory.device is None
-    assert [stage.process for stage in config.stages] == [
-        "pipeline",
-        "pipeline",
-        "pipeline",
-    ]
-    assert [
-        stage.gpu_memory_fraction for stage in config.stages if stage.gpu is not None
-    ] == [None, None]
-    build_compiled_process_topology(config)
-    assert (
-        PIPELINE_CONFIG_REGISTRY.get_config("VoxtralTTSForConditionalGeneration")
-        is VoxtralTTSPipelineConfig
-    )
 
 
 def test_voxtral_stage_factories_preserve_generation_placement_and_resolve_vocoder(
@@ -204,18 +180,6 @@ def test_voxtral_speech_validation_rejects_ignored_fields(
 def test_voxtral_vocoder_rejects_empty_audio_codes(audio_codes) -> None:
     with pytest.raises(ValueError, match="generated no audio codes"):
         ensure_non_empty_audio_codes(audio_codes)
-
-
-def test_voxtral_audio_waveform_payload_is_compact() -> None:
-    payload = audio_waveform_payload(
-        torch.tensor([0.0, 0.5, -0.5]),
-        source_hint="Voxtral TTS",
-    )
-
-    audio = np.frombuffer(payload["audio_waveform"], dtype=np.float32)
-    assert audio.tolist() == [0.0, 0.5, -0.5]
-    assert payload["audio_waveform_shape"] == [3]
-    assert payload["audio_waveform_dtype"] == "float32"
 
 
 def test_voxtral_audio_codes_payload_is_compact() -> None:
@@ -700,17 +664,14 @@ def test_voxtral_generation_reenables_cuda_graph_after_bootstrap(
             init_graph_calls.append(True)
 
     class FakeWorker:
+        speculative_worker = None
+
         def __init__(self, server_args) -> None:
             self.model_runner = FakeSGLangRunner(server_args)
             self.enable_prefill_input_embeds = False
 
     monkeypatch.setattr(
         engine_factory, "_resolve_checkpoint", lambda model_path: model_path
-    )
-    monkeypatch.setattr(
-        stages,
-        "write_voxtral_sglang_config",
-        lambda checkpoint_dir: f"{checkpoint_dir}/config.json",
     )
     monkeypatch.setattr(
         stages,
@@ -804,6 +765,37 @@ def test_voxtral_generation_reenables_cuda_graph_after_bootstrap(
     assert scheduler.server_args.disable_cuda_graph is False
     assert scheduler.server_args.enable_torch_compile is True
     assert scheduler.server_args.torch_compile_max_bs == 16
+
+
+@pytest.mark.parametrize(
+    ("device", "expected_graph_batch_sizes"),
+    [
+        ("cpu", []),
+        ("cuda:0", [[1, 2, 4]]),
+    ],
+)
+def test_voxtral_acoustic_graphs_are_captured_only_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    expected_graph_batch_sizes: list[list[int]],
+) -> None:
+    from sglang_omni.models.voxtral_tts.pipeline import engine_builder
+
+    captured_batch_sizes: list[list[int]] = []
+
+    class FakeModel:
+        def init_acoustic_graphs(self, batch_sizes: list[int]) -> None:
+            captured_batch_sizes.append(batch_sizes)
+
+    monkeypatch.setattr(
+        engine_builder, "get_decode_cuda_graph_bs", lambda server_args: [1, 2, 4]
+    )
+    builder = engine_builder.VoxtralTtsEngineBuilder()
+    builder.device = device
+
+    builder.post_cuda_graph_setup(FakeModel(), SimpleNamespace())
+
+    assert captured_batch_sizes == expected_graph_batch_sizes
 
 
 def test_enable_inductor_gemm_autotune_sets_per_shape_autotuning() -> None:
@@ -958,3 +950,22 @@ def test_voxtral_acoustic_graphs_refresh_inputs_and_advance_rng() -> None:
         torch.testing.assert_close(actual_first, expected_first, rtol=0, atol=0)
         torch.testing.assert_close(actual_second, expected_second, rtol=0, atol=0)
         torch.testing.assert_close(actual_overflow, expected_overflow, rtol=0, atol=0)
+
+
+def test_voxtral_config_parser_builds_the_config_from_params_json(tmp_path) -> None:
+    """The checkpoint has no config.json, and ServerArgs reads its config at resolve time."""
+    (tmp_path / "params.json").write_text(
+        json.dumps({"dim": 64, "n_layers": 2, "n_heads": 8, "vocab_size": 256})
+    )
+    VoxtralTtsEngineBuilder().pre_infra_setup(str(tmp_path))
+
+    config = get_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        model_config_parser=VOXTRAL_CONFIG_PARSER,
+    )
+
+    assert config.architectures == ["VoxtralSGLangTTSModel"]
+    assert config.hidden_size == 64
+    assert config.num_hidden_layers == 2
+    assert config.vocab_size == 256

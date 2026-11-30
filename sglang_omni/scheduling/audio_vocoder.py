@@ -127,7 +127,7 @@ class StreamingVocoderScheduler(StreamingSimpleScheduler, ABC):
             device=self.device,
             stream_overlap_tokens=self.stream_overlap_tokens,
             stream_crossfade_samples=self.stream_crossfade_samples,
-            decode_window=self.decode_window,
+            decode_window=self.flush_decode_window(stream_state),
         )
         messages: list[OutgoingMessage] = []
         if audio_chunk is not None:
@@ -152,7 +152,15 @@ class StreamingVocoderScheduler(StreamingSimpleScheduler, ABC):
                     data={
                         field_name: field_value
                         for field_name, field_value in result.data.items()
-                        if field_name in {"audio_data", "sample_rate", "modality"}
+                        if field_name
+                        in {
+                            "audio_data",
+                            "audio_waveform",
+                            "audio_waveform_shape",
+                            "audio_waveform_dtype",
+                            "sample_rate",
+                            "modality",
+                        }
                     },
                     metadata={"modality": "audio"},
                 )
@@ -172,6 +180,13 @@ class StreamingVocoderScheduler(StreamingSimpleScheduler, ABC):
             )
         )
         return messages
+
+    def flush_decode_window(
+        self, stream_state: StreamVocoderState
+    ) -> WindowDecoder | None:
+        """The decoder for the request's final window; models may bind it to the
+        window the state describes."""
+        return self.decode_window
 
     def clear_stream_state(self, request_id: str) -> None:
         self.stream_states.pop(request_id, None)
