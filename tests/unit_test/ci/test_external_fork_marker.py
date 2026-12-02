@@ -4,5 +4,5 @@
 from __future__ import annotations
 
 
-def test_external_fork_marker_one() -> None:
+def test_external_fork_marker_two() -> None:
     assert 1 + 1 == 2
