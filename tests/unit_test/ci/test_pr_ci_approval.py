@@ -630,3 +630,38 @@ def test_self_hosted_and_reusable_workflows_fail_closed_on_missing_approval_or_s
         if str(step.get("uses", "")).startswith("actions/checkout@")
     )
     assert checkout.get("with", {}).get("persist-credentials") is False
+
+
+def test_migrated_workflows_trigger_on_pull_request_target_and_isolate_hf_token() -> (
+    None
+):
+    for relative_path in ENTRY_WORKFLOWS:
+        workflow = load_workflow(relative_path)
+        triggers = workflow.get(True) or workflow.get("on")
+        assert (
+            "pull_request_target" in triggers and "pull_request" not in triggers
+        ), relative_path
+
+    omni_workflow = load_workflow(".github/workflows/omni-ci.yaml")
+    prefetch = omni_workflow["jobs"]["prefetch-weights"]
+    assert "/data/omni-ci" not in str(prefetch["container"]["options"])
+    prefetch_checkout = next(
+        step
+        for step in prefetch["steps"]
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert (
+        prefetch_checkout["uses"]
+        == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+    )
+    assert prefetch_checkout["with"]["ref"] == "${{ github.sha }}"
+    for job_name, job in omni_workflow["jobs"].items():
+        if job_name != "prefetch-weights":
+            assert "secrets" not in job and "HF_TOKEN" not in yaml.safe_dump(
+                job
+            ), job_name
+        else:
+            pass
+    for relative_path in REUSABLE_WORKFLOWS:
+        raw_text = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
+        assert "HF_TOKEN" not in raw_text and "secrets." not in raw_text, relative_path
