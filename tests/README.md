@@ -20,7 +20,8 @@ tests/
     │   ├── test_duplex_*.py
     │   ├── test_fdb_*.py
     │   ├── test_dataset_regressions.py
-    │   └── test_runtime_metrics.py
+    │   ├── test_runtime_metrics.py
+    │   └── test_statement_probe.py
     ├── cli/
     │   └── test_sglang_backend.py
     ├── client/

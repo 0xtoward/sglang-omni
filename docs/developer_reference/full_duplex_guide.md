@@ -1324,6 +1324,15 @@ python -m benchmarks.metrics.server_probes --server-url http://127.0.0.1:8000 --
   python -m benchmarks.eval.benchmark_omni_seedtts --generate-only --model minicpmo --port 8000 --max-samples 64 --max-concurrency 4
 ```
 
+To drill into a slow Python host step without editing repository files on disk, wrap the server or benchmark launch with `benchmarks/metrics/statement_probe.py`. It rewrites targeted functions with statement-level wall and thread CPU timers in memory at import time across subprocesses and merges per-process timings on exit:
+
+```bash
+python -m benchmarks.metrics.statement_probe \
+  --target sglang_omni.models.minicpm_o.session_adapters:ThinkerAdapter.build \
+  --output-dir runs/thinker-build-probe --slow-ms 0.1 -- \
+  python -m benchmarks.eval.benchmark_duplex_serving --profile minicpmo-native-pr2377
+```
+
 (minicpm-o-45-on-one-h100)=
 
 **MiniCPM-o 4.5 on one H100**
