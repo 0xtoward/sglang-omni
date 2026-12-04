@@ -22,9 +22,9 @@ run-name: >-
 # workflow SHA, so it does not wait for those suites to finish.
 #
 # PR-scoped homes (/data/omni-ci/pr-<N>) persist on the runner for reuse across
-# pushes (runner TTL, e.g. 3 days). reconcile_omni_ci_env.sh validates fingerprint,
-# pins, and imports before reuse; otherwise rebuilds OMNI_CI_HOME.
-# cleanup-pr-ci-home-on-close.yaml removes the home when the PR closes.
+# pushes. reconcile_omni_ci_env.sh validates fingerprint, pins, and imports
+# before reuse; otherwise rebuilds OMNI_CI_HOME. setup prunes stale PR homes
+# untouched for 7 days on this host before checking out PR code.
 #
 # OMNI_CI_HOME must live under /data/omni-ci (a persistent host bind mount), NOT
 # under /github/home: the runner's TempDirectoryManager wipes /github/home
@@ -283,6 +283,39 @@ jobs:
         -v /data/cache/huggingface:/github/home/.cache/huggingface
         -v /data/cache/huggingface:/root/.cache/huggingface
     steps:
+      - name: Clean prune script directory
+        shell: bash
+        run: rm -rf .prune-scripts
+
+      - name: Checkout trusted prune script
+        id: prune_checkout
+        continue-on-error: true
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # note (0xtoward): under pull_request_target github.sha is the trusted commit for this run, so stale PR home cleanup never executes PR-supplied code.
+          ref: ${{ github.sha }}
+          path: .prune-scripts
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/scripts/prune_stale_pr_ci_homes.py
+
+      - name: Prune stale PR CI homes
+        if: ${{ steps.prune_checkout.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          /opt/sglang/bin/python3 -I .prune-scripts/.github/scripts/prune_stale_pr_ci_homes.py \
+            --root /data/omni-ci \
+            --current-home "${OMNI_CI_HOME}" \
+            --max-age-hours 168
+
+      - name: Remove prune script directory
+        if: ${{ always() }}
+        shell: bash
+        run: rm -rf .prune-scripts
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:

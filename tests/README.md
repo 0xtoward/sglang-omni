@@ -26,7 +26,8 @@ tests/
     │   ├── test_ensure_hf_models.py
     │   ├── test_pr_ci_approval.py
     │   ├── test_pr_description.py
-    │   └── test_pr_labeler.py
+    │   ├── test_pr_labeler.py
+    │   └── test_prune_stale_pr_ci_homes.py
     ├── cli/
     │   └── test_sglang_backend.py
     ├── client/
