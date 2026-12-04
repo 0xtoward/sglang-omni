@@ -40,6 +40,16 @@ runs:
         echo "UV_CACHE_DIR=/data/omni-ci/uv-cache" >> "${GITHUB_ENV}"
         echo "OMNI_CI_PYTHON=${OMNI_CI_HOME}/${{ inputs.venv-name }}/bin/python" >> "${GITHUB_ENV}"
 
+    - name: Touch PR CI home activity marker
+      shell: bash
+      run: |
+        if [[ "${OMNI_CI_HOME}" == /data/omni-ci/pr-* ]] && [ -f .github/scripts/prune_stale_pr_ci_homes.py ]; then
+          /opt/sglang/bin/python3 -I .github/scripts/prune_stale_pr_ci_homes.py \
+            --root /data/omni-ci \
+            --current-home "${OMNI_CI_HOME}" \
+            --touch-only
+        fi
+
     - name: Restore cache
       shell: bash
       env:
