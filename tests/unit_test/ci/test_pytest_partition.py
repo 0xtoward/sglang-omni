@@ -722,3 +722,498 @@ def test_pytest_partition_surfaces_import_error_in_assigned_shard(
     assert "selected module import failure" in shard_zero.stdout
     assert shard_one.returncode == 0
     assert shard_one.executed_cases == [("tests.test_healthy", "test_healthy_case")]
+
+
+def test_pytest_partition_splits_oversized_file_across_shards_with_item_weights(
+    tmp_path: Path,
+) -> None:
+    """Oversized stateless files split across shards with 1:1 parity and better balance."""
+    partition_size = 2
+
+    workspace = tmp_path / "repo"
+    giant_dir = workspace / "tests" / "unit_test" / "giant"
+    peer_dir = workspace / "tests" / "unit_test" / "peer"
+    giant_dir.mkdir(parents=True)
+    peer_dir.mkdir(parents=True)
+    write_synthetic_pyproject(workspace)
+    stub_root = write_ci_register_stub(tmp_path / "stubs")
+
+    (giant_dir / "test_giant.py").write_text(
+        "\n".join(
+            [
+                "def test_heavy_one(tmp_path) -> None:",
+                "    assert tmp_path.exists()",
+                "",
+                "def test_heavy_two(tmp_path) -> None:",
+                "    assert tmp_path.exists()",
+                "",
+                "def test_uncached_added_case() -> None:",
+                "    assert True",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (peer_dir / "test_peer.py").write_text(
+        "def test_peer_case() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    (peer_dir / "test_unselected_heavy.py").write_text(
+        'raise RuntimeError("normal peer file in other shard must not import")\n',
+        encoding="utf-8",
+    )
+    durations_file = workspace / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "tests/unit_test/giant/test_giant.py": 200.0,
+                "tests/unit_test/giant/test_giant.py::test_heavy_one": 100.0,
+                "tests/unit_test/giant/test_giant.py::test_heavy_two": 100.0,
+                "tests/unit_test/peer/test_peer.py": 40.0,
+                "tests/unit_test/peer/test_unselected_heavy.py": 20.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    shard_zero = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/unit_test/giant",
+            "tests/unit_test/peer/test_peer.py",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "0",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "split_shard0.xml",
+    )
+    shard_one = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/unit_test/giant",
+            "tests/unit_test/peer/test_peer.py",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "1",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "split_shard1.xml",
+    )
+
+    assert shard_zero.returncode == 0, shard_zero.stdout + shard_zero.stderr
+    assert shard_one.returncode == 0, shard_one.stdout + shard_one.stderr
+    combined_cases = shard_zero.executed_cases + shard_one.executed_cases
+    assert len(combined_cases) == len(set(combined_cases))
+    assert set(combined_cases) == {
+        ("tests.unit_test.giant.test_giant", "test_heavy_one"),
+        ("tests.unit_test.giant.test_giant", "test_heavy_two"),
+        ("tests.unit_test.giant.test_giant", "test_uncached_added_case"),
+        ("tests.unit_test.peer.test_peer", "test_peer_case"),
+    }
+    shard_zero_heavy = {name for _, name in shard_zero.executed_cases}
+    shard_one_heavy = {name for _, name in shard_one.executed_cases}
+    assert "test_heavy_one" in shard_zero_heavy or "test_heavy_two" in shard_zero_heavy
+    assert "test_heavy_one" in shard_one_heavy or "test_heavy_two" in shard_one_heavy
+
+
+def test_pytest_partition_keeps_oversized_file_with_transitive_session_fixture_atomic(
+    tmp_path: Path,
+) -> None:
+    """Oversized files using repo session/module fixtures stay together on one shard."""
+    partition_size = 2
+
+    workspace = tmp_path / "repo"
+    tests_dir = workspace / "tests" / "unit_test" / "shared"
+    tests_dir.mkdir(parents=True)
+    write_synthetic_pyproject(workspace)
+    stub_root = write_ci_register_stub(tmp_path / "stubs")
+
+    init_counter_file = tmp_path / "session_fixture_inits.txt"
+    (tests_dir / "conftest.py").write_text(
+        "\n".join(
+            [
+                "from pathlib import Path",
+                "import pytest",
+                "",
+                "@pytest.fixture(scope='session')",
+                "def shared_resource() -> int:",
+                f'    with Path({str(init_counter_file)!r}).open("a", encoding="utf-8") as fh:',
+                '        fh.write("init\\n")',
+                "    return 42",
+                "",
+                "@pytest.fixture",
+                "def wrapped_resource(shared_resource: int) -> int:",
+                "    return shared_resource",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tests_dir / "test_shared_oversized.py").write_text(
+        "\n".join(
+            [
+                "def test_first(wrapped_resource: int) -> None:",
+                "    assert wrapped_resource == 42",
+                "",
+                "def test_second(wrapped_resource: int) -> None:",
+                "    assert wrapped_resource == 42",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tests_dir / "test_small.py").write_text(
+        "def test_small_case() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    durations_file = workspace / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "tests/unit_test/shared/test_shared_oversized.py": 200.0,
+                "tests/unit_test/shared/test_shared_oversized.py::test_first": 100.0,
+                "tests/unit_test/shared/test_shared_oversized.py::test_second": 100.0,
+                "tests/unit_test/shared/test_small.py": 10.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    shard_zero = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "0",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "session_shard0.xml",
+    )
+    shard_one = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "1",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "session_shard1.xml",
+    )
+
+    assert shard_zero.returncode == 0
+    assert shard_one.returncode == 0
+    assert len(init_counter_file.read_text(encoding="utf-8").splitlines()) == 1
+    expected_shared = frozenset(
+        {
+            ("tests.unit_test.shared.test_shared_oversized", "test_first"),
+            ("tests.unit_test.shared.test_shared_oversized", "test_second"),
+        }
+    )
+    expected_small = frozenset(
+        {("tests.unit_test.shared.test_small", "test_small_case")}
+    )
+    assert {
+        frozenset(shard_zero.executed_cases),
+        frozenset(shard_one.executed_cases),
+    } == {
+        expected_shared,
+        expected_small,
+    }
+
+
+def test_pytest_partition_keeps_class_scoped_fixture_methods_together(
+    tmp_path: Path,
+) -> None:
+    """Oversized files using class-scoped fixtures split at class granularity."""
+    partition_size = 2
+
+    workspace = tmp_path / "repo"
+    tests_dir = workspace / "tests"
+    tests_dir.mkdir(parents=True)
+    write_synthetic_pyproject(workspace)
+    stub_root = write_ci_register_stub(tmp_path / "stubs")
+
+    class_init_log = tmp_path / "class_inits.txt"
+    (tests_dir / "test_class_scoped.py").write_text(
+        "\n".join(
+            [
+                "from pathlib import Path",
+                "import pytest",
+                "",
+                "@pytest.fixture(scope='class')",
+                "def per_class_state() -> int:",
+                f'    with Path({str(class_init_log)!r}).open("a", encoding="utf-8") as fh:',
+                '        fh.write("cls\\n")',
+                "    return 7",
+                "",
+                "class TestAlphaGroup:",
+                "    def test_a_one(self, per_class_state: int) -> None:",
+                "        assert per_class_state == 7",
+                "",
+                "    def test_a_two(self, per_class_state: int) -> None:",
+                "        assert per_class_state == 7",
+                "",
+                "class TestBetaGroup:",
+                "    def test_b_one(self, per_class_state: int) -> None:",
+                "        assert per_class_state == 7",
+                "",
+                "    def test_b_two(self, per_class_state: int) -> None:",
+                "        assert per_class_state == 7",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    durations_file = workspace / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "tests/test_class_scoped.py": 200.0,
+                "tests/test_class_scoped.py::TestAlphaGroup::test_a_one": 50.0,
+                "tests/test_class_scoped.py::TestAlphaGroup::test_a_two": 50.0,
+                "tests/test_class_scoped.py::TestBetaGroup::test_b_one": 50.0,
+                "tests/test_class_scoped.py::TestBetaGroup::test_b_two": 50.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    shard_zero = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "0",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "cls_shard0.xml",
+    )
+    shard_one = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "1",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "cls_shard1.xml",
+    )
+
+    assert shard_zero.returncode == 0
+    assert shard_one.returncode == 0
+    assert len(class_init_log.read_text(encoding="utf-8").splitlines()) == 2
+    assert {name for _, name in shard_zero.executed_cases} in (
+        {"test_a_one", "test_a_two"},
+        {"test_b_one", "test_b_two"},
+    )
+    assert {name for _, name in shard_one.executed_cases} in (
+        {"test_a_one", "test_a_two"},
+        {"test_b_one", "test_b_two"},
+    )
+    assert set(shard_zero.executed_cases).isdisjoint(set(shard_one.executed_cases))
+
+
+def test_pytest_partition_surfaces_failure_in_new_case_inside_oversized_split_file(
+    tmp_path: Path,
+) -> None:
+    """An uncached failing test inside an oversized file fails in exactly one shard."""
+    partition_size = 2
+    passing_exit_codes = (0, PARTITION_EXIT_NO_TESTS_COLLECTED)
+
+    workspace = tmp_path / "repo"
+    tests_dir = workspace / "tests"
+    tests_dir.mkdir(parents=True)
+    write_synthetic_pyproject(workspace)
+    stub_root = write_ci_register_stub(tmp_path / "stubs")
+
+    (tests_dir / "test_oversized_with_regression.py").write_text(
+        "\n".join(
+            [
+                "def test_ok_cached() -> None:",
+                "    assert True",
+                "",
+                "def test_new_failing_case() -> None:",
+                '    assert False, "new case failure in oversized file"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    durations_file = workspace / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "tests/test_oversized_with_regression.py": 200.0,
+                "tests/test_oversized_with_regression.py::test_ok_cached": 190.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    failed_shards: list[int] = []
+    for partition_id in range(partition_size):
+        shard = run_pytest_subprocess(
+            workspace=workspace,
+            stub_root=stub_root,
+            pytest_arguments=[
+                "tests/",
+                "-p",
+                "scripts.ci.utils.pytest_partition",
+                "--auto-partition-id",
+                str(partition_id),
+                "--auto-partition-size",
+                str(partition_size),
+                "--partition-model-file",
+                str(durations_file),
+            ],
+            junit_path=tmp_path / f"oversized_fail_{partition_id}.xml",
+        )
+        if shard.returncode == 1:
+            assert "new case failure in oversized file" in shard.stdout
+            failed_shards.append(partition_id)
+        else:
+            assert shard.returncode in passing_exit_codes
+
+    assert len(failed_shards) == 1
+
+
+def test_pytest_partition_splits_oversized_file_using_in_repo_venv_session_fixture(
+    tmp_path: Path,
+) -> None:
+    """Oversized files using session fixtures inside a repo .venv still split."""
+    partition_size = 2
+
+    workspace = tmp_path / "repo"
+    tests_dir = workspace / "tests"
+    venv_site_dir = workspace / ".venv" / "lib" / "python3.12" / "site-packages"
+    tests_dir.mkdir(parents=True)
+    venv_site_dir.mkdir(parents=True)
+    write_synthetic_pyproject(workspace)
+    stub_root = write_ci_register_stub(tmp_path / "stubs")
+
+    (venv_site_dir / "fake_plugin_fixtures.py").write_text(
+        "\n".join(
+            [
+                "import pytest",
+                "",
+                "@pytest.fixture(scope='session')",
+                "def venv_session_state() -> str:",
+                "    return 'plugin'",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tests_dir / "conftest.py").write_text(
+        "\n".join(
+            [
+                "import sys",
+                "from pathlib import Path",
+                "",
+                f"sys.path.insert(0, {str(venv_site_dir)!r})",
+                "from fake_plugin_fixtures import venv_session_state  # noqa: E402, F401",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tests_dir / "test_venv_oversized.py").write_text(
+        "\n".join(
+            [
+                "def test_part_one(venv_session_state: str) -> None:",
+                "    assert venv_session_state == 'plugin'",
+                "",
+                "def test_part_two(venv_session_state: str) -> None:",
+                "    assert venv_session_state == 'plugin'",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    durations_file = workspace / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "tests/test_venv_oversized.py": 200.0,
+                "tests/test_venv_oversized.py::test_part_one": 100.0,
+                "tests/test_venv_oversized.py::test_part_two": 100.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    shard_zero = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "0",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "venv_shard0.xml",
+    )
+    shard_one = run_pytest_subprocess(
+        workspace=workspace,
+        stub_root=stub_root,
+        pytest_arguments=[
+            "tests/",
+            "-p",
+            "scripts.ci.utils.pytest_partition",
+            "--auto-partition-id",
+            "1",
+            "--auto-partition-size",
+            str(partition_size),
+            "--partition-model-file",
+            str(durations_file),
+        ],
+        junit_path=tmp_path / "venv_shard1.xml",
+    )
+
+    assert shard_zero.returncode == 0
+    assert shard_one.returncode == 0
+    assert {name for _, name in shard_zero.executed_cases} | {
+        name for _, name in shard_one.executed_cases
+    } == {"test_part_one", "test_part_two"}
+    assert len(shard_zero.executed_cases) == 1
+    assert len(shard_one.executed_cases) == 1
