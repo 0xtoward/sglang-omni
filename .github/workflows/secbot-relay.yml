@@ -1,0 +1,81 @@
+name: Sec-Bot OIDC Relay
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: Commit SHA to fetch verdict for
+        required: true
+        type: string
+      base_sha:
+        description: Optional base SHA binding
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: none
+  id-token: write
+  statuses: write
+
+jobs:
+  relay-status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch Sec-Bot verdict via OIDC and write Commit Status
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          RELAY_URL: ${{ vars.SECBOT_RELAY_URL || 'https://omni-sec-relay.qlou005.workers.dev' }}
+          STATUS_CONTEXT: ${{ vars.SECBOT_STATUS_CONTEXT || 'sec-bot/ci-agent-oidc' }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const fullRepo = `${owner}/${repo}`;
+            const pr = context.payload.pull_request;
+            const sha = (pr?.head?.sha || process.env.INPUT_HEAD_SHA || '').trim().toLowerCase();
+            const baseSha = (pr?.base?.sha || process.env.INPUT_BASE_SHA || '').trim().toLowerCase();
+            const relayUrl = process.env.RELAY_URL.replace(/\/+$/, '');
+            const statusContext = process.env.STATUS_CONTEXT;
+            if (!/^[0-9a-f]{40}$/.test(sha)) {
+              core.setFailed(`Invalid head SHA: ${sha}`);
+              return;
+            }
+
+            const jwt = await core.getIDToken(relayUrl);
+            core.setSecret(jwt);
+            const params = new URLSearchParams({ repo: fullRepo, head_sha: sha });
+            if (/^[0-9a-f]{40}$/.test(baseSha)) params.set('base_sha', baseSha);
+
+            let verdict = null;
+            for (let i = 0; i < 24; i += 1) {
+              const resp = await fetch(`${relayUrl}/v1/verdicts?${params}`, {
+                headers: { Authorization: `Bearer ${jwt}`, Accept: 'application/json' },
+              });
+              if (!resp.ok) {
+                core.setFailed(`Relay HTTP ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
+                return;
+              }
+              const data = await resp.json();
+              if (data.found && (data.state === 'success' || data.state === 'failure')) {
+                verdict = data;
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 5000));
+            }
+
+            const state = verdict ? verdict.state : 'failure';
+            const description = verdict?.description || 'Sec-Bot verdict timed out — manual review required.';
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha,
+              state,
+              context: statusContext,
+              description: description.slice(0, 140),
+            });
+            core.info(`Published ${statusContext}=${state} on ${sha.slice(0, 12)}`);
