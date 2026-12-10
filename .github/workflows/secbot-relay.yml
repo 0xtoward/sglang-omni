@@ -30,8 +30,8 @@ jobs:
         env:
           RELAY_URL: ${{ vars.SECBOT_RELAY_URL || 'https://omni-sec-relay.qlou005.workers.dev' }}
           STATUS_CONTEXT: ${{ vars.SECBOT_STATUS_CONTEXT || 'sec-bot/ci-agent-oidc' }}
-          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
-          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+          INPUT_HEAD_SHA: ${{ github.event.inputs.head_sha }}
+          INPUT_BASE_SHA: ${{ github.event.inputs.base_sha }}
         with:
           script: |
             const { owner, repo } = context.repo;
