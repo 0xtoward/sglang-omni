@@ -21,7 +21,6 @@ APPROVAL_CONTEXT = "ci/run-ci-approved"
 DEFAULT_APPROVAL_MODE = "pr"
 STRICT_APPROVAL_MODE = "commit"
 VALID_APPROVAL_MODES = frozenset({DEFAULT_APPROVAL_MODE, STRICT_APPROVAL_MODE})
-TERMINAL_SECBOT_FAILURE_STATES = frozenset({"failure", "error"})
 APPROVAL_CREATOR = "github-actions[bot]"
 APPROVER_REPO_PERMISSIONS = frozenset({"write", "maintain", "admin"})
 PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
@@ -224,17 +223,23 @@ def has_force_override(
     )
 
 
-def has_authorized_approval_label(
+def resolve_authorized_approval_label(
     token: str, repository: str, pull_number: int, head_sha: str
-) -> bool:
-    """Require a live approval label from an authorized actor on the current PR head."""
+) -> tuple[bool, str]:
+    """Verify live approval label on the current PR head and return (authorized, live_base_sha)."""
     pull_request = github_api_json(token, repository, f"/pulls/{pull_number}")
     if not isinstance(pull_request, Mapping):
         raise RuntimeError(f"Expected PR metadata for #{pull_number}.")
     else:
         pass
     head = pull_request.get("head")
+    base = pull_request.get("base")
     labels = pull_request.get("labels")
+    live_base_sha = base.get("sha") if isinstance(base, Mapping) else ""
+    if not isinstance(live_base_sha, str):
+        live_base_sha = ""
+    else:
+        pass
     if (
         pull_request.get("state") != "open"
         or not isinstance(head, Mapping)
@@ -245,7 +250,7 @@ def has_authorized_approval_label(
             for label in labels
         )
     ):
-        return False
+        return False, live_base_sha
     else:
         pass
 
@@ -283,11 +288,21 @@ def has_authorized_approval_label(
         else:
             page += 1
     if not actor_login:
-        return False
+        return False, live_base_sha
     elif actor_login == APPROVAL_CREATOR:
-        return True
+        return True, live_base_sha
     else:
-        return check_login_can_approve(token, repository, actor_login)
+        return check_login_can_approve(token, repository, actor_login), live_base_sha
+
+
+def has_authorized_approval_label(
+    token: str, repository: str, pull_number: int, head_sha: str
+) -> bool:
+    """Require a live approval label from an authorized actor on the current PR head."""
+    authorized, _ = resolve_authorized_approval_label(
+        token, repository, pull_number, head_sha
+    )
+    return authorized
 
 
 def evaluate_mode_approval(
@@ -315,7 +330,10 @@ def evaluate_mode_approval(
     else:
         pass
 
-    if not has_authorized_approval_label(token, repository, pull_number, head_sha):
+    label_approved, live_base_sha = resolve_authorized_approval_label(
+        token, repository, pull_number, head_sha
+    )
+    if not label_approved:
         return (
             False,
             False,
@@ -324,7 +342,11 @@ def evaluate_mode_approval(
     else:
         pass
 
-    if not is_full_commit_sha(base_sha):
+    # note (0xtoward): bind --force overrides to the live PR base SHA so retargets invalidate stale overrides and main advances stay recoverable.
+    effective_base_sha = (
+        live_base_sha if is_full_commit_sha(live_base_sha) else base_sha
+    )
+    if not is_full_commit_sha(effective_base_sha):
         return (
             False,
             False,
@@ -333,7 +355,7 @@ def evaluate_mode_approval(
     else:
         pass
 
-    if has_force_override(token, repository, pull_number, base_sha, head_sha):
+    if has_force_override(token, repository, pull_number, effective_base_sha, head_sha):
         return (
             True,
             False,

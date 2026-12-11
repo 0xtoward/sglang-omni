@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      issues: read
       pull-requests: read
       statuses: read
     outputs:
@@ -65,6 +66,9 @@ jobs:
       contents: read
       pull-requests: read
     environment: secbot-ingest
+    outputs:
+      artifact_name: ${{ steps.bundle.outputs.artifact_name }}
+      engine_sha: ${{ steps.bundle.outputs.engine_sha }}
     steps:
       - name: Verify LLM keys are absent in ingest
         env:
@@ -110,6 +114,7 @@ jobs:
             --out /tmp/secbot-snapshot.json
 
       - name: Seal snapshot artifact when key is configured
+        id: bundle
         env:
           SECBOT_ARTIFACT_KEY: ${{ secrets.SECBOT_ARTIFACT_KEY }}
         run: |
@@ -123,11 +128,13 @@ jobs:
           else
             mv /tmp/secbot-snapshot.json /tmp/secbot-art/snapshot.json
           fi
+          echo "artifact_name=secbot-snapshot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+          echo "engine_sha=$(git -C .secbot rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
       - name: Upload immutable snapshot artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: secbot-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.bundle.outputs.artifact_name }}
           path: /tmp/secbot-art
           retention-days: 1
 
@@ -148,7 +155,7 @@ jobs:
       - name: Download immutable snapshot artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: secbot-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.ingest.outputs.artifact_name }}
           path: /tmp/secbot-art
 
       - name: Unseal snapshot artifact when encrypted
@@ -175,7 +182,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: ${{ vars.SECBOT_REPO || 'zhaochenyang20/omni-security-bot' }}
-          ref: ${{ vars.SECBOT_REF || 'main' }}
+          ref: ${{ needs.ingest.outputs.engine_sha }}
           token: ${{ secrets.SECBOT_REPO_READ_TOKEN || github.token }}
           path: .secbot
           persist-credentials: false
@@ -197,6 +204,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: secbot-hint-${{ needs.precheck.outputs.pr_number || github.run_id }}
+      cancel-in-progress: false
     permissions:
       pull-requests: write
     outputs:
@@ -255,40 +265,53 @@ jobs:
                 reason = `mode=commit: ci-approved + sec-bot clean (${process.env.AUDIT_MODEL || "d41+k3"}, ${process.env.AUDIT_ELAPSED || "0"}s)`;
               } else {
                 approved = "false";
+                const infraFailed =
+                  process.env.INGEST_RESULT !== "success" ||
+                  process.env.AUDIT_RESULT !== "success";
                 const vLabel = process.env.AUDIT_VERDICT || "error";
                 reason = `mode=commit: sec-bot blocked (${vLabel}); requires /approve-ci ${headSha.slice(0, 12)} --force`;
                 if (prNumber > 0 && headSha.length === 40) {
-                  const marker = "<!-- secbot-gate-hint -->";
-                  const summary = (process.env.AUDIT_SUMMARY || "Inspect workflow logs for details.").slice(0, 200);
-                  const body = [
-                    marker,
-                    `Sec-Bot flagged commit \`${headSha.slice(0, 12)}\` as unsafe (\`${vLabel}\`) and blocked self-hosted CI.`,
-                    `Summary: ${summary}`,
-                    `If a maintainer confirms this is safe, comment \`/approve-ci ${headSha.slice(0, 12)} --force\` to override and run CI.`,
-                  ].join("\n\n");
-                  const comments = await github.paginate(github.rest.issues.listComments, {
+                  const livePr = await github.rest.pulls.get({
                     owner: context.repo.owner,
                     repo: context.repo.repo,
-                    issue_number: prNumber,
-                    per_page: 100,
+                    pull_number: prNumber,
                   });
-                  const existing = comments.find(
-                    (c) => c.user && c.user.login === "github-actions[bot]" && (c.body || "").includes(marker)
-                  );
-                  if (existing) {
-                    await github.rest.issues.updateComment({
-                      owner: context.repo.owner,
-                      repo: context.repo.repo,
-                      comment_id: existing.id,
-                      body,
-                    });
-                  } else {
-                    await github.rest.issues.createComment({
+                  if (livePr.data.state === "open" && livePr.data.head.sha === headSha) {
+                    const marker = "<!-- secbot-gate-hint -->";
+                    const summary = (process.env.AUDIT_SUMMARY || "Inspect workflow logs for details.").slice(0, 200);
+                    const headline = infraFailed
+                      ? `Sec-Bot could not complete security audit for commit \`${headSha.slice(0, 12)}\` and blocked self-hosted CI.`
+                      : `Sec-Bot flagged commit \`${headSha.slice(0, 12)}\` as unsafe (\`${vLabel}\`) and blocked self-hosted CI.`;
+                    const body = [
+                      marker,
+                      headline,
+                      `Summary: ${summary}`,
+                      `If a maintainer confirms this is safe, comment \`/approve-ci ${headSha.slice(0, 12)} --force\` to override and run CI.`,
+                    ].join("\n\n");
+                    const comments = await github.paginate(github.rest.issues.listComments, {
                       owner: context.repo.owner,
                       repo: context.repo.repo,
                       issue_number: prNumber,
-                      body,
+                      per_page: 100,
                     });
+                    const existing = comments.find(
+                      (c) => c.user && c.user.login === "github-actions[bot]" && (c.body || "").includes(marker)
+                    );
+                    if (existing) {
+                      await github.rest.issues.updateComment({
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        comment_id: existing.id,
+                        body,
+                      });
+                    } else {
+                      await github.rest.issues.createComment({
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        issue_number: prNumber,
+                        body,
+                      });
+                    }
                   }
                 }
               }

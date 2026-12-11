@@ -8,18 +8,16 @@ import os
 import re
 import sys
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
 import github
 from github import Auth, Github
 from pr_ci_approval import (
-    APPROVAL_CREATOR,
     APPROVAL_LABEL,
-    DEFAULT_APPROVAL_MODE,
     PULL_REQUEST_EVENTS,
     SKIP_UNAPPROVED_STEP_NAME,
+    STRICT_APPROVAL_MODE,
     build_force_override_context,
     check_login_can_approve,
     fetch_commit_statuses,
@@ -493,12 +491,18 @@ def run_selection_priority(
     return (event_rank, tier, workflow_run.created_at, workflow_run.id)
 
 
+def has_secbot_gate_job(workflow_run: github.WorkflowRun.WorkflowRun) -> bool:
+    return any(
+        (getattr(job, "name", "") or "").startswith("secbot-gate")
+        for job in workflow_run.jobs()
+    )
+
+
 def rerun_matching_workflows(
     gh_repo: github.Repository.Repository,
     pr: github.PullRequest.PullRequest,
     full_rerun_workflows: frozenset[str] | None = None,
     only_approval_skipped: bool = False,
-    allow_pending_secbot: bool = False,
 ) -> RerunOutcome:
     head_sha = pr.head.sha
     live_pull_request = gh_repo.get_pull(pr.number)
@@ -595,6 +599,21 @@ def rerun_matching_workflows(
                 f"PR #{pr.number} lacks authorized {APPROVAL_LABEL}; refusing CI rerun."
             )
             rejected_workflows.append(workflow_name)
+            continue
+        elif (
+            requires_approval
+            and not same_repo_approved
+            and parse_approval_mode(os.environ.get("CI_APPROVAL_MODE"))
+            == STRICT_APPROVAL_MODE
+            and not has_secbot_gate_job(run)
+        ):
+            pre_gate_reason = (
+                f"{workflow_name}: workflow run predates secbot-gate; "
+                "push a new commit or re-apply label to trigger a gated run"
+            )
+            print(f"Refusing pre-gate rerun for PR #{pr.number}: {pre_gate_reason}")
+            rejected_workflows.append(workflow_name)
+            rejection_reasons.append(pre_gate_reason)
             continue
         else:
             pass
@@ -717,7 +736,6 @@ def handle_approve_ci(
         pull_request,
         full_rerun_workflows=workflows_to_rerun,
         only_approval_skipped=True,
-        allow_pending_secbot=True,
     )
     if outcome.active_workflows or outcome.rejected_workflows:
         details: list[str] = []

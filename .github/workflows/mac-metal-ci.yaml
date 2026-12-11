@@ -47,13 +47,14 @@ jobs:
     secrets: inherit
     permissions:
       contents: read
+      issues: read
       pull-requests: write
       statuses: read
 
   preflight:
     name: mac-metal-ci-gate
     needs: [secbot-gate]
-    if: always() && (needs.secbot-gate.result == 'success' || needs.secbot-gate.result == 'skipped')
+    if: always() && needs.secbot-gate.result != 'cancelled'
     concurrency:
       group: mac-metal-ci-preflight-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true

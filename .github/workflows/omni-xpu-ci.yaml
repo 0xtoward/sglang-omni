@@ -121,13 +121,14 @@ jobs:
     secrets: inherit
     permissions:
       contents: read
+      issues: read
       pull-requests: write
       statuses: read
 
   preflight:
     name: xpu-ci-gate
     needs: [check-changes, secbot-gate]
-    if: always() && needs.check-changes.outputs.xpu == 'true' && (needs.secbot-gate.result == 'success' || needs.secbot-gate.result == 'skipped')
+    if: always() && needs.check-changes.result == 'success' && needs.check-changes.outputs.xpu == 'true' && needs.secbot-gate.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:

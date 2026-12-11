@@ -63,6 +63,7 @@ class FakeWorkflowRun:
     display_title: str | None = None
     pull_requests: list[SimpleNamespace] = field(default_factory=list)
     skipped_for_approval: bool = True
+    has_secbot_gate: bool = True
     status: str = "completed"
     head_branch: str = "shared-branch"
     head_repository: SimpleNamespace = field(default_factory=lambda: FORK_REPO)
@@ -80,11 +81,17 @@ class FakeWorkflowRun:
         )
 
     def jobs(self) -> list[SimpleNamespace]:
+        job_list: list[SimpleNamespace] = []
+        if self.has_secbot_gate:
+            job_list.append(SimpleNamespace(name="secbot-gate / finalize", steps=[]))
+        else:
+            pass
         if self.skipped_for_approval:
             step = SimpleNamespace(name="Skip unapproved PR", conclusion="failure")
-            return [SimpleNamespace(steps=[step])]
+            job_list.append(SimpleNamespace(name="preflight", steps=[step]))
         else:
-            return []
+            pass
+        return job_list
 
     def rerun(self) -> bool:
         self.full_reruns += 1
@@ -154,6 +161,7 @@ class FakeRepository:
         if path == f"/pulls/{self.pull_request.number}":
             return {
                 "state": self.pull_request.state,
+                "base": {"sha": self.pull_request.base.sha},
                 "head": {"sha": self.pull_request.head.sha},
                 "labels": [{"name": label} for label in self.pull_request.labels],
             }
@@ -1519,11 +1527,15 @@ def test_entry_workflows_and_slash_handler_wire_synchronous_secbot_gate() -> Non
         assert secbot_job.get("secrets") == "inherit", relative_path
         assert secbot_job.get("permissions") == {
             "contents": "read",
+            "issues": "read",
             "pull-requests": "write",
             "statuses": "read",
         }, relative_path
         preflight = workflow["jobs"]["preflight"]
         assert "secbot-gate" in preflight.get("needs", []), relative_path
+        assert "needs.secbot-gate.result != 'cancelled'" in str(
+            preflight.get("if", "")
+        ), relative_path
         preflight_steps = preflight["steps"]
         approval_step = next(
             step
@@ -1577,6 +1589,12 @@ def test_secbot_gate_reusable_workflow_enforces_split_job_privilege_isolation() 
     audit_job = workflow["jobs"]["audit"]
     finalize_job = workflow["jobs"]["finalize"]
 
+    assert precheck_job["permissions"] == {
+        "contents": "read",
+        "issues": "read",
+        "pull-requests": "read",
+        "statuses": "read",
+    }
     assert "environment" not in precheck_job and "RADIXARK" not in yaml.safe_dump(
         precheck_job
     )
@@ -1585,10 +1603,13 @@ def test_secbot_gate_reusable_workflow_enforces_split_job_privilege_isolation() 
     assert "aes-256-cbc" in yaml.safe_dump(
         ingest_job
     ) and "aes-256-cbc" in yaml.safe_dump(audit_job)
+    assert "needs.ingest.outputs.artifact_name" in yaml.safe_dump(audit_job)
+    assert "needs.ingest.outputs.engine_sha" in yaml.safe_dump(audit_job)
     assert audit_job["permissions"] == {}
     assert audit_job["environment"] == "secbot-audit"
     assert "osv-scanner" not in yaml.safe_dump(audit_job)
     assert finalize_job["permissions"] == {"pull-requests": "write"}
+    assert "concurrency" in finalize_job
     assert "RADIXARK" not in yaml.safe_dump(finalize_job)
     assert ".result" not in yaml.safe_dump(triggers)
 
@@ -1622,3 +1643,85 @@ def test_rerun_matching_workflows_allows_full_rerun_when_ci_approved_in_commit_m
     slash_module.rerun_matching_workflows(repository, pull_request)
 
     assert (workflow_run.full_reruns, workflow_run.failed_reruns) == (1, 0)
+
+
+def test_commit_mode_refuses_rerunning_pre_gate_workflow_run(
+    slash_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CI_APPROVAL_MODE", "commit")
+    pull_request, _ = make_pull_request(
+        initial_labels=("run-unit-test-ci-only", "ci-approved")
+    )
+    pull_request.label_events.append(make_label_event("maintainer"))
+    pre_gate_run = FakeWorkflowRun(11, skipped_for_approval=True, has_secbot_gate=False)
+    repository = FakeRepository({"maintainer": "write"}, [pre_gate_run], pull_request)
+    monkeypatch.setattr(
+        sys.modules["pr_ci_approval"], "github_api_json", repository.github_api_json
+    )
+
+    outcome = slash_module.rerun_matching_workflows(
+        repository, pull_request, only_approval_skipped=True
+    )
+
+    assert outcome.rerun_count == 0, "Pre-gate run must not be rerun in commit mode"
+    assert pre_gate_run.full_reruns == 0
+    assert any(
+        "predates secbot-gate" in reason for reason in outcome.rejection_reasons
+    ), outcome.rejection_reasons
+
+
+def test_commit_mode_binds_force_override_to_live_base_sha(
+    approval_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live_base_sha = "e" * 40
+    pull_request, _ = make_pull_request(
+        initial_labels=("run-unit-test-ci-only", "ci-approved")
+    )
+    pull_request.base.sha = live_base_sha
+    pull_request.label_events.append(make_label_event("maintainer"))
+    repository = FakeRepository({"maintainer": "write"}, [], pull_request)
+    repository.statuses[HEAD_SHA] = [
+        {
+            "context": approval_module.build_force_override_context(42, BASE_SHA),
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        }
+    ]
+    monkeypatch.setattr(approval_module, "github_api_json", repository.github_api_json)
+
+    approved_stale, _ = approval_module.has_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="commit",
+        base_sha=BASE_SHA,
+        secbot_verdict_state="failure",
+    )
+
+    assert (
+        approved_stale is False
+    ), "Override bound to stale event base SHA must not approve live base SHA"
+
+    repository.statuses[HEAD_SHA].append(
+        {
+            "context": approval_module.build_force_override_context(42, live_base_sha),
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        }
+    )
+    approved_live, _ = approval_module.has_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="commit",
+        base_sha=BASE_SHA,
+        secbot_verdict_state="failure",
+    )
+
+    assert (
+        approved_live is True
+    ), "Override bound to live PR base SHA must recover run even when event base moved"
