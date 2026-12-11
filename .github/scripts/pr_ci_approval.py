@@ -112,6 +112,7 @@ def fetch_github_oidc_token(audience: str) -> str:
         headers={
             "Authorization": f"Bearer {request_token}",
             "Accept": "application/json",
+            "User-Agent": "sglang-omni-ci-approval/1.0",
         },
     )
     with urllib.request.urlopen(request, timeout=20) as response:
@@ -150,6 +151,7 @@ def fetch_relay_verdict_state(
         headers={
             "Authorization": f"Bearer {oidc_token}",
             "Accept": "application/json",
+            "User-Agent": "sglang-omni-ci-approval/1.0",
         },
     )
     try:
@@ -157,8 +159,13 @@ def fetch_relay_verdict_state(
             payload: object = json.load(response)
     except urllib.error.HTTPError as error:
         if error.code in (401, 403):
+            detail = ""
+            try:
+                detail = error.read().decode("utf-8", errors="replace")[:200]
+            except Exception:
+                pass
             print(
-                f"OIDC relay rejected authentication/authorization (HTTP {error.code}).",
+                f"OIDC relay rejected authentication/authorization (HTTP {error.code}): {detail}",
                 file=sys.stderr,
             )
             return "error"
