@@ -5,23 +5,27 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
+      pr_number:
+        description: Pull request number to bind verdict
+        required: true
+        type: string
       head_sha:
         description: 40-character commit SHA to relay
         required: true
         type: string
       base_sha:
-        description: Optional 40-character base SHA binding
-        required: false
-        default: ""
+        description: 40-character base SHA binding
+        required: true
         type: string
 
 permissions:
   contents: none
   id-token: write
+  pull-requests: write
   statuses: write
 
 concurrency:
-  group: secbot-relay-${{ github.event.pull_request.number || github.event.inputs.head_sha }}
+  group: secbot-relay-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.event.inputs.head_sha }}
   cancel-in-progress: true
 
 jobs:
@@ -33,44 +37,96 @@ jobs:
         (vars.SECBOT_RELAY_SCOPE == 'all' ||
          github.event.pull_request.head.repo.full_name != github.repository)))
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Fetch Sec-Bot verdict via OIDC and write Commit Status
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           RELAY_URL: ${{ vars.SECBOT_RELAY_URL }}
+          CI_APPROVAL_MODE: ${{ vars.CI_APPROVAL_MODE }}
+          INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
           INPUT_HEAD_SHA: ${{ github.event.inputs.head_sha }}
           INPUT_BASE_SHA: ${{ github.event.inputs.base_sha }}
         with:
           script: |
             const { owner, repo } = context.repo;
             const pr = context.payload.pull_request;
+            const prNumber = Number(pr?.number || process.env.INPUT_PR_NUMBER || 0);
             const sha = (pr?.head?.sha || process.env.INPUT_HEAD_SHA || '').trim().toLowerCase();
             const baseSha = (pr?.base?.sha || process.env.INPUT_BASE_SHA || '').trim().toLowerCase();
             const relayUrl = process.env.RELAY_URL.replace(/\/+$/, '');
+            if (!Number.isInteger(prNumber) || prNumber <= 0) return core.setFailed(`Invalid PR number: ${prNumber}`);
             if (!/^[0-9a-f]{40}$/.test(sha)) return core.setFailed(`Invalid head SHA: ${sha}`);
+            if (!/^[0-9a-f]{40}$/.test(baseSha)) return core.setFailed(`Invalid base SHA: ${baseSha}`);
+
             const jwt = await core.getIDToken(relayUrl);
             core.setSecret(jwt);
-            const params = new URLSearchParams({ repo: `${owner}/${repo}`, head_sha: sha });
-            if (/^[0-9a-f]{40}$/.test(baseSha)) params.set('base_sha', baseSha);
+            const params = new URLSearchParams({
+              repo: `${owner}/${repo}`,
+              pr_number: String(prNumber),
+              base_sha: baseSha,
+              head_sha: sha,
+            });
+
             let verdict = null;
-            for (let i = 0; i < 30; i += 1) {
+            for (let i = 0; i < 60; i += 1) {
               const resp = await fetch(`${relayUrl}/v1/verdicts?${params}`, {
                 headers: { Authorization: `Bearer ${jwt}`, Accept: 'application/json' },
               });
-              if (!resp.ok) return core.setFailed(`Relay HTTP ${resp.status}`);
-              const data = await resp.json();
-              if (data.found && (data.state === 'success' || data.state === 'failure')) {
-                verdict = data;
-                break;
+              if (resp.status === 401 || resp.status === 403) {
+                return core.setFailed(`Relay auth rejected (HTTP ${resp.status})`);
+              }
+              if (resp.ok) {
+                const data = await resp.json();
+                if (data.found && (data.state === 'success' || data.state === 'failure')) {
+                  verdict = data;
+                  break;
+                }
               }
               await new Promise((r) => setTimeout(r, 5000));
             }
+
+            const state = verdict ? verdict.state : 'failure';
+            const description = (
+              verdict?.description || 'Sec-Bot verdict timed out after 300s — manual review required.'
+            ).slice(0, 140);
             await github.rest.repos.createCommitStatus({
               owner,
               repo,
               sha,
-              state: verdict ? verdict.state : 'failure',
+              state,
               context: 'sec-bot/ci-agent',
-              description: (verdict?.description || 'Sec-Bot verdict timed out — manual review required.').slice(0, 140),
+              description,
             });
+
+            // Only post a deduplicated override hint when commit-mode gating is active,
+            // the PR is already ci-approved by a maintainer, and Sec-Bot failed or timed out.
+            if (state !== 'success' && (process.env.CI_APPROVAL_MODE || '').trim().toLowerCase() === 'commit') {
+              const livePr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              const hasApprovalLabel = livePr.data.labels.some((label) => label.name === 'ci-approved');
+              if (hasApprovalLabel && livePr.data.head.sha.toLowerCase() === sha) {
+                const marker = '<!-- secbot-gate-hint -->';
+                const shortSha = sha.slice(0, 12);
+                const body = [
+                  marker,
+                  `Sec-Bot blocked or timed out on commit \`${shortSha}\`: ${description}`,
+                  '',
+                  `- After reviewing the diff, a maintainer can override this commit only with: \`/approve-ci ${shortSha} --force\``,
+                  '- If Sec-Bot is experiencing an outage, an admin can temporarily switch repo variable `CI_APPROVAL_MODE` to `pr`.',
+                ].join('\n');
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  per_page: 100,
+                });
+                const existing = comments.find(
+                  (c) => c.user?.login === 'github-actions[bot]' && (c.body || '').includes(marker),
+                );
+                if (existing) {
+                  await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+                } else {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+                }
+              }
+            }

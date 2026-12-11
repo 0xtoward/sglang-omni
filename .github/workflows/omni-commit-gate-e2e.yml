@@ -13,6 +13,10 @@ on:
         description: 40-char PR head SHA
         required: true
         type: string
+      base_sha:
+        description: 40-char PR base SHA
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -28,7 +32,13 @@ jobs:
   preflight:
     name: Commit-Mode Approval Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+      issues: read
+      pull-requests: read
+      statuses: read
     outputs:
       approved: ${{ steps.approval.outputs.approved }}
       head_sha: ${{ steps.approval.outputs.head_sha }}
@@ -40,14 +50,16 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Check PR CI approval (force fork commit-mode path)
+      - name: Check PR CI approval (direct OIDC Relay v2 commit-mode path)
         id: approval
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CI_APPROVAL_MODE: ${{ vars.CI_APPROVAL_MODE }}
           SECBOT_AGENT_LOGINS: ${{ vars.SECBOT_AGENT_LOGINS }}
+          SECBOT_RELAY_URL: ${{ vars.SECBOT_RELAY_URL }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.inputs.head_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.inputs.base_sha }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -56,7 +68,9 @@ jobs:
 
           mode = mod.parse_approval_mode(os.environ.get("CI_APPROVAL_MODE"))
           secbot_logins = mod.parse_allowed_logins(os.environ.get("SECBOT_AGENT_LOGINS"))
+          relay_url = mod.normalize_relay_url(os.environ.get("SECBOT_RELAY_URL"))
           head_sha = os.environ["HEAD_SHA"]
+          base_sha = os.environ["BASE_SHA"]
           approved, reason = mod.has_mode_approval(
               os.environ["GITHUB_TOKEN"],
               os.environ["GITHUB_REPOSITORY"],
@@ -64,10 +78,12 @@ jobs:
               head_sha,
               approval_mode=mode,
               secbot_logins=secbot_logins,
-              wait_timeout_seconds=180,
+              base_sha=base_sha,
+              relay_url=relay_url,
+              wait_timeout_seconds=300,
               poll_interval_seconds=5,
           )
-          print(f"approval_mode={mode} secbot_logins={sorted(secbot_logins)}")
+          print(f"approval_mode={mode} relay_url={relay_url} base_sha={base_sha[:12]} head_sha={head_sha[:12]}")
           print(f"approved={approved} reason={reason}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"approved={'true' if approved else 'false'}\n")
@@ -89,6 +105,8 @@ jobs:
     if: needs.preflight.outputs.approved == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - name: Checkout approved exact commit SHA
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

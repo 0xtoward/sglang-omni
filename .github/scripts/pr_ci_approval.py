@@ -24,7 +24,7 @@ DEFAULT_APPROVAL_MODE = "pr"
 STRICT_APPROVAL_MODE = "commit"
 VALID_APPROVAL_MODES = frozenset({DEFAULT_APPROVAL_MODE, STRICT_APPROVAL_MODE})
 TERMINAL_SECBOT_FAILURE_STATES = frozenset({"failure", "error"})
-DEFAULT_SECBOT_WAIT_TIMEOUT_SECONDS = 180
+DEFAULT_SECBOT_WAIT_TIMEOUT_SECONDS = 300
 DEFAULT_SECBOT_POLL_INTERVAL_SECONDS = 10
 APPROVAL_CREATOR = "github-actions[bot]"
 APPROVER_REPO_PERMISSIONS = frozenset({"write", "maintain", "admin"})
@@ -68,6 +68,171 @@ def parse_allowed_logins(configured_logins: str | None) -> frozenset[str]:
             for login in configured_logins.split(",")
             if login.strip()
         )
+
+
+def normalize_relay_url(raw_url: str | None) -> str:
+    if raw_url is None:
+        return ""
+    else:
+        pass
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    elif not cleaned.startswith("https://"):
+        raise ValueError(f"SECBOT_RELAY_URL must start with https://, got {raw_url!r}.")
+    else:
+        return cleaned
+
+
+def parse_wait_timeout_seconds(raw_timeout: str | None) -> int:
+    if raw_timeout is None or not raw_timeout.strip():
+        return DEFAULT_SECBOT_WAIT_TIMEOUT_SECONDS
+    else:
+        parsed = int(raw_timeout.strip())
+        return max(0, parsed)
+
+
+def fetch_github_oidc_token(audience: str) -> str:
+    """Exchange GitHub Actions ambient OIDC credentials for a short-lived JWT."""
+    request_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+    request_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+    if not request_url or not request_token:
+        raise RuntimeError(
+            "ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN must be set "
+            "(ensure preflight job grants id-token: write)."
+        )
+    else:
+        pass
+    separator = "&" if "?" in request_url else "?"
+    token_url = (
+        f"{request_url}{separator}audience={urllib.parse.quote(audience, safe='')}"
+    )
+    request = urllib.request.Request(
+        token_url,
+        headers={
+            "Authorization": f"Bearer {request_token}",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload: object = json.load(response)
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("value"), str):
+        raise RuntimeError("GitHub OIDC endpoint did not return a JWT value.")
+    else:
+        return payload["value"]
+
+
+def fetch_relay_verdict_state(
+    relay_url: str,
+    repository: str,
+    pull_number: int,
+    base_sha: str,
+    head_sha: str,
+    *,
+    oidc_token: str,
+) -> str | None:
+    """Query the OIDC verdict relay pinned to repo, PR number, base SHA, and head SHA."""
+    if not is_full_commit_sha(base_sha) or not is_full_commit_sha(head_sha):
+        return "error"
+    else:
+        pass
+    query = urllib.parse.urlencode(
+        {
+            "repo": repository,
+            "pr_number": str(pull_number),
+            "base_sha": base_sha.lower(),
+            "head_sha": head_sha.lower(),
+        }
+    )
+    endpoint = f"{relay_url}/v1/verdicts?{query}"
+    request = urllib.request.Request(
+        endpoint,
+        headers={
+            "Authorization": f"Bearer {oidc_token}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload: object = json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            print(
+                f"OIDC relay rejected authentication/authorization (HTTP {error.code}).",
+                file=sys.stderr,
+            )
+            return "error"
+        else:
+            print(
+                f"OIDC relay transient HTTP {error.code}; will retry.", file=sys.stderr
+            )
+            return None
+    except Exception as error:
+        print(f"OIDC relay request error ({error}); will retry.", file=sys.stderr)
+        return None
+    if not isinstance(payload, Mapping) or payload.get("found") is not True:
+        return None
+    else:
+        pass
+    returned_pr = payload.get("pr_number")
+    returned_base = payload.get("base_sha")
+    returned_head = payload.get("head_sha")
+    returned_state = payload.get("state")
+    if (
+        returned_pr != pull_number
+        or not isinstance(returned_base, str)
+        or returned_base.lower() != base_sha.lower()
+        or not isinstance(returned_head, str)
+        or returned_head.lower() != head_sha.lower()
+        or not isinstance(returned_state, str)
+    ):
+        return "error"
+    else:
+        normalized = returned_state.lower()
+        if normalized in ("success", "failure", "error"):
+            return normalized
+        else:
+            return None
+
+
+def resolve_secbot_state(
+    token: str,
+    repository: str,
+    pull_number: int,
+    base_sha: str,
+    head_sha: str,
+    *,
+    relay_url: str,
+    secbot_logins: frozenset[str],
+    statuses: list[Mapping[str, object]] | None = None,
+    oidc_token: str | None = None,
+) -> tuple[str | None, str]:
+    """Read authoritative Sec-Bot state from the OIDC relay when configured, else commit status."""
+    if relay_url:
+        active_token = (
+            oidc_token if oidc_token is not None else fetch_github_oidc_token(relay_url)
+        )
+        state = fetch_relay_verdict_state(
+            relay_url,
+            repository,
+            pull_number,
+            base_sha,
+            head_sha,
+            oidc_token=active_token,
+        )
+        return state, "OIDC relay"
+    else:
+        active_statuses = (
+            statuses
+            if statuses is not None
+            else fetch_commit_statuses(token, repository, head_sha)
+        )
+        state = latest_trusted_status_state(
+            active_statuses,
+            context=SECBOT_CONTEXT,
+            allowed_creators=secbot_logins,
+        )
+        return state, SECBOT_CONTEXT
 
 
 def user_can_approve(
@@ -262,6 +427,8 @@ def has_mode_approval(
     *,
     approval_mode: str,
     secbot_logins: frozenset[str],
+    base_sha: str = "",
+    relay_url: str = "",
     wait_timeout_seconds: int = 0,
     poll_interval_seconds: int = DEFAULT_SECBOT_POLL_INTERVAL_SECONDS,
 ) -> tuple[bool, str]:
@@ -296,22 +463,41 @@ def has_mode_approval(
     else:
         pass
 
-    secbot_state = latest_trusted_status_state(
-        statuses,
-        context=SECBOT_CONTEXT,
-        allowed_creators=secbot_logins,
+    clean_relay_url = normalize_relay_url(relay_url)
+    oidc_token: str | None = None
+    if clean_relay_url:
+        try:
+            oidc_token = fetch_github_oidc_token(clean_relay_url)
+        except Exception as error:
+            return (
+                False,
+                f"mode=commit: OIDC token acquisition failed ({error}); requires /approve-ci {head_sha[:12]} --force",
+            )
+    else:
+        pass
+
+    secbot_state, source_label = resolve_secbot_state(
+        token,
+        repository,
+        pull_number,
+        base_sha,
+        head_sha,
+        relay_url=clean_relay_url,
+        secbot_logins=secbot_logins,
+        statuses=statuses,
+        oidc_token=oidc_token,
     )
     if secbot_state == "success":
-        return True, f"mode=commit: {APPROVAL_LABEL} label + {SECBOT_CONTEXT} success"
+        return True, f"mode=commit: {APPROVAL_LABEL} label + {source_label} success"
     elif secbot_state in TERMINAL_SECBOT_FAILURE_STATES:
         return (
             False,
-            f"mode=commit: {SECBOT_CONTEXT} reported {secbot_state}; requires /approve-ci <sha> --force",
+            f"mode=commit: {source_label} reported {secbot_state}; requires /approve-ci {head_sha[:12]} --force",
         )
-    elif not secbot_logins or wait_timeout_seconds <= 0:
+    elif (not clean_relay_url and not secbot_logins) or wait_timeout_seconds <= 0:
         return (
             False,
-            f"mode=commit: missing {SECBOT_CONTEXT} success or {APPROVAL_CONTEXT} override",
+            f"mode=commit: missing {source_label} success or {APPROVAL_CONTEXT} override",
         )
     else:
         pass
@@ -347,25 +533,34 @@ def has_mode_approval(
             )
         else:
             pass
-        secbot_state = latest_trusted_status_state(
-            statuses,
-            context=SECBOT_CONTEXT,
-            allowed_creators=secbot_logins,
+        secbot_state, source_label = resolve_secbot_state(
+            token,
+            repository,
+            pull_number,
+            base_sha,
+            head_sha,
+            relay_url=clean_relay_url,
+            secbot_logins=secbot_logins,
+            statuses=statuses,
+            oidc_token=oidc_token,
         )
         if secbot_state == "success":
             return (
                 True,
-                f"mode=commit: {APPROVAL_LABEL} label + {SECBOT_CONTEXT} success",
+                f"mode=commit: {APPROVAL_LABEL} label + {source_label} success",
             )
         elif secbot_state in TERMINAL_SECBOT_FAILURE_STATES:
             return (
                 False,
-                f"mode=commit: {SECBOT_CONTEXT} reported {secbot_state}; requires /approve-ci <sha> --force",
+                f"mode=commit: {source_label} reported {secbot_state}; requires /approve-ci {head_sha[:12]} --force",
             )
         else:
             pass
 
-    return False, f"mode=commit: timed out waiting for {SECBOT_CONTEXT} status"
+    return (
+        False,
+        f"mode=commit: timed out waiting for {source_label} verdict; inspect PR or run /approve-ci {head_sha[:12]} --force",
+    )
 
 
 def load_event_payload() -> Mapping[str, object]:
@@ -386,6 +581,7 @@ def load_event_payload() -> Mapping[str, object]:
 class PullRequestEventMetadata:
     pull_number: int
     head_sha: str
+    base_sha: str
     author_login: str
     head_repo_full_name: str | None
 
@@ -400,6 +596,7 @@ def extract_pull_request_metadata(
         pass
     number = pull_request.get("number")
     head = pull_request.get("head")
+    base = pull_request.get("base")
     user = pull_request.get("user")
     if (
         not isinstance(number, int)
@@ -416,6 +613,9 @@ def extract_pull_request_metadata(
     else:
         pass
     assert isinstance(head_sha, str)
+    raw_base_sha = base.get("sha") if isinstance(base, Mapping) else None
+    base_sha = raw_base_sha if is_full_commit_sha(raw_base_sha) else ""
+    assert isinstance(base_sha, str)
     head_repo = head.get("repo")
     head_repo_full_name: str | None = None
     if isinstance(head_repo, Mapping):
@@ -429,6 +629,7 @@ def extract_pull_request_metadata(
     return PullRequestEventMetadata(
         pull_number=number,
         head_sha=head_sha,
+        base_sha=base_sha,
         author_login=author_login,
         head_repo_full_name=head_repo_full_name,
     )
@@ -530,6 +731,10 @@ def run_check_approval(output_path: Path) -> int:
     else:
         approval_mode = parse_approval_mode(os.environ.get("CI_APPROVAL_MODE"))
         secbot_logins = parse_allowed_logins(os.environ.get("SECBOT_AGENT_LOGINS"))
+        relay_url = normalize_relay_url(os.environ.get("SECBOT_RELAY_URL"))
+        wait_timeout = parse_wait_timeout_seconds(
+            os.environ.get("SECBOT_WAIT_TIMEOUT_SECONDS")
+        )
         is_approved, reason = has_mode_approval(
             token,
             repository,
@@ -537,14 +742,18 @@ def run_check_approval(output_path: Path) -> int:
             metadata.head_sha,
             approval_mode=approval_mode,
             secbot_logins=secbot_logins,
-            wait_timeout_seconds=DEFAULT_SECBOT_WAIT_TIMEOUT_SECONDS,
+            base_sha=metadata.base_sha,
+            relay_url=relay_url,
+            wait_timeout_seconds=wait_timeout,
         )
 
+    single_line_reason = " ".join(reason.splitlines()).strip()
     append_github_outputs(
         output_path,
         {
             "approved": "true" if is_approved else "false",
             "head_sha": metadata.head_sha,
+            "reason": single_line_reason,
         },
     )
     print(
