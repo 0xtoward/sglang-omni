@@ -1,0 +1,94 @@
+name: Omni Commit Gate E2E
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
+
+concurrency:
+  group: omni-commit-gate-e2e-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: Commit-Mode Approval Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    outputs:
+      approved: ${{ steps.approval.outputs.approved }}
+      head_sha: ${{ steps.approval.outputs.head_sha }}
+      reason: ${{ steps.approval.outputs.reason }}
+    steps:
+      - name: Checkout trusted gate script (main)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Check PR CI approval (force fork commit-mode path)
+        id: approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_APPROVAL_MODE: ${{ vars.CI_APPROVAL_MODE }}
+          SECBOT_AGENT_LOGINS: ${{ vars.SECBOT_AGENT_LOGINS }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, ".github/scripts")
+          import pr_ci_approval as mod
+
+          mode = mod.parse_approval_mode(os.environ.get("CI_APPROVAL_MODE"))
+          secbot_logins = mod.parse_allowed_logins(os.environ.get("SECBOT_AGENT_LOGINS"))
+          head_sha = os.environ["HEAD_SHA"]
+          approved, reason = mod.has_mode_approval(
+              os.environ["GITHUB_TOKEN"],
+              os.environ["GITHUB_REPOSITORY"],
+              int(os.environ["PR_NUMBER"]),
+              head_sha,
+              approval_mode=mode,
+              secbot_logins=secbot_logins,
+              wait_timeout_seconds=180,
+              poll_interval_seconds=5,
+          )
+          print(f"approval_mode={mode} secbot_logins={sorted(secbot_logins)}")
+          print(f"approved={approved} reason={reason}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"approved={'true' if approved else 'false'}\n")
+              fh.write(f"head_sha={head_sha}\n")
+              fh.write(f"reason={reason}\n")
+          PY
+
+      - name: Skip unapproved PR
+        if: steps.approval.outputs.approved != 'true'
+        env:
+          BLOCK_REASON: ${{ steps.approval.outputs.reason }}
+        run: |
+          printf 'Blocked: %s\n' "${BLOCK_REASON}"
+          exit 1
+
+  run-sandbox-ci:
+    name: Sandbox Protected CI
+    needs: preflight
+    if: needs.preflight.outputs.approved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout approved exact commit SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.preflight.outputs.head_sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out commit SHA
+        run: |
+          actual="$(git rev-parse HEAD)"
+          expected="${{ needs.preflight.outputs.head_sha }}"
+          test "${actual}" = "${expected}"
+          echo "SANDBOX_CI_EXECUTED_ON=${actual}"
