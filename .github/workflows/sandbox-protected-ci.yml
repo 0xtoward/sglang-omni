@@ -2,6 +2,11 @@ name: Sandbox Protected CI
 
 on:
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number on this fork to gate"
+        required: true
+        type: string
   pull_request_target:
     types: [opened, labeled, synchronize, reopened, ready_for_review]
 
@@ -15,8 +20,9 @@ permissions:
 
 jobs:
   secbot-gate:
-    if: github.event_name == 'pull_request_target'
     uses: ./.github/workflows/_secbot-gate.yml
+    with:
+      dispatch_pr_number: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || '' }}
     secrets: inherit
     permissions:
       contents: read
@@ -46,7 +52,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CI_APPROVAL_MODE: ${{ vars.CI_APPROVAL_MODE }}
           SECBOT_VERDICT_STATE: ${{ needs.secbot-gate.outputs.verdict_state }}
-        run: python .github/scripts/pr_ci_approval.py check-approval --github-output "${GITHUB_OUTPUT}"
+          DISPATCH_PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || '' }}
+        run: |
+          if [ -n "${DISPATCH_PR_NUMBER}" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${DISPATCH_PR_NUMBER}" | jq '{pull_request: .}' > /tmp/pr_event.json
+            GITHUB_EVENT_NAME=pull_request_target GITHUB_EVENT_PATH=/tmp/pr_event.json \
+              python .github/scripts/pr_ci_approval.py check-approval --github-output "${GITHUB_OUTPUT}"
+          else
+            python .github/scripts/pr_ci_approval.py check-approval --github-output "${GITHUB_OUTPUT}"
+          fi
 
       - name: Skip unapproved PR
         if: ${{ steps.approval.outputs.approved != 'true' }}
