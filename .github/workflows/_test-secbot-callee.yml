@@ -78,8 +78,7 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   data = json.loads(resp.read().decode())
               dt = round(time.monotonic() - t0, 2)
-              content = data["choices"][0]["message"]["content"].strip().replace("
-", " ")[:120]
+              content = " ".join(data["choices"][0]["message"]["content"].split())[:120]
               return (name, "OK", dt, content)
           t_all = time.monotonic()
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
