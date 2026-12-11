@@ -1,0 +1,78 @@
+name: Sandbox Protected CI
+
+on:
+  pull_request_target:
+    types: [opened, labeled, synchronize, reopened, ready_for_review]
+
+permissions:
+  actions: read
+  contents: read
+  checks: read
+  issues: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  secbot-gate:
+    if: github.event_name == 'pull_request_target'
+    uses: ./.github/workflows/_secbot-gate.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: read
+
+  preflight:
+    name: sandbox-ci-gate
+    needs: [secbot-gate]
+    if: always() && (needs.secbot-gate.result == 'success' || needs.secbot-gate.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      approved: ${{ steps.approval.outputs.approved }}
+      head_sha: ${{ steps.approval.outputs.head_sha }}
+      reason: ${{ steps.approval.outputs.reason }}
+    steps:
+      - name: Checkout trusted scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check PR CI approval
+        id: approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_APPROVAL_MODE: ${{ vars.CI_APPROVAL_MODE }}
+          SECBOT_VERDICT_STATE: ${{ needs.secbot-gate.outputs.verdict_state }}
+        run: python .github/scripts/pr_ci_approval.py check-approval --github-output "${GITHUB_OUTPUT}"
+
+      - name: Skip unapproved PR
+        if: ${{ steps.approval.outputs.approved != 'true' }}
+        env:
+          HEAD_SHA: ${{ steps.approval.outputs.head_sha }}
+          BLOCK_REASON: ${{ steps.approval.outputs.reason }}
+        run: |
+          printf '::error::Sandbox CI gate blocked head %s (%s)\n' "${HEAD_SHA}" "${BLOCK_REASON}"
+          exit 1
+
+  protected-ci:
+    name: sandbox-protected-gpu-sim
+    needs: [preflight]
+    if: needs.preflight.result == 'success' && needs.preflight.outputs.approved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify downstream job has zero secbot secrets
+        env:
+          D41_KEY: ${{ secrets.RADIXARK_DEEPSEEK_API_KEY }}
+          K3_KEY: ${{ secrets.RADIXARK_API_KEY }}
+          READ_TOK: ${{ secrets.SECBOT_REPO_READ_TOKEN }}
+          ART_KEY: ${{ secrets.SECBOT_ARTIFACT_KEY }}
+          HEAD_SHA: ${{ needs.preflight.outputs.head_sha }}
+        run: |
+          if [ -n "${D41_KEY}" ] || [ -n "${K3_KEY}" ] || [ -n "${READ_TOK}" ] || [ -n "${ART_KEY}" ]; then
+            echo "::error::Secret leaked into downstream protected-ci job!"
+            exit 1
+          fi
+          echo "PROTECTED_CI_EXECUTED head=${HEAD_SHA} secrets_isolated=true"
