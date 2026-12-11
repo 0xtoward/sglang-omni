@@ -23,6 +23,7 @@ SCRIPTS_DIR = REPO_ROOT / ".github/scripts"
 SLASH_HANDLER_PATH = REPO_ROOT / "scripts/ci/utils/slash_command_handler.py"
 HEAD_SHA = "1" * 40
 OTHER_SHA = "2" * 40
+BASE_SHA = "3" * 40
 EARLY_TIME = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 COMMENT_TIME = datetime(2026, 12, 1, 10, 5, tzinfo=timezone.utc)
 FORK_REPO = SimpleNamespace(id=999, full_name="external-user/sglang-omni")
@@ -118,6 +119,23 @@ class FakeRepository:
         else:
             return SimpleNamespace(name=name)
 
+    def get_commit(self, sha: str) -> SimpleNamespace:
+        statuses = self.statuses.setdefault(sha, [])
+
+        def create_status(
+            state: str, context: str, description: str
+        ) -> SimpleNamespace:
+            entry = {
+                "state": state,
+                "context": context,
+                "description": description,
+                "creator": {"login": "github-actions[bot]"},
+            }
+            statuses.insert(0, entry)
+            return SimpleNamespace(**entry)
+
+        return SimpleNamespace(create_status=create_status)
+
     def create_label(self, name: str, color: str, description: str) -> SimpleNamespace:
         self.repository_labels.add(name)
         return SimpleNamespace(name=name, color=color, description=description)
@@ -207,7 +225,7 @@ def write_pull_request_event(
             "pull_request": {
                 "number": pull_number,
                 "head": head,
-                "base": {"ref": "main"},
+                "base": {"ref": "main", "sha": BASE_SHA},
                 "user": {"login": "maintainer"},
             }
         }
@@ -254,6 +272,7 @@ def make_pull_request(
         number=pull_number,
         state="open",
         user=SimpleNamespace(login="external-author"),
+        base=SimpleNamespace(sha=BASE_SHA, ref="main"),
         head=SimpleNamespace(sha=HEAD_SHA, ref="shared-branch", repo=FORK_REPO),
         comments=comments,
         labels=labels,
@@ -362,10 +381,9 @@ def test_run_check_approval_enforces_event_source_and_pr_approval(
     output_path = tmp_path / "github_output"
 
     assert approval_module.run_check_approval(output_path) == 0
-    assert parse_key_value_file(output_path) == {
-        "approved": expected_approved,
-        "head_sha": HEAD_SHA,
-    }
+    outputs = parse_key_value_file(output_path)
+    assert outputs["approved"] == expected_approved
+    assert outputs["head_sha"] == HEAD_SHA
 
 
 @pytest.mark.parametrize(
@@ -809,10 +827,9 @@ def test_one_command_approves_future_heads_and_label_removal_revokes_ci(
         )
         output_path = tmp_path / f"approved-{commit_sha}"
         assert approval.run_check_approval(output_path) == 0
-        assert parse_key_value_file(output_path) == {
-            "approved": "true",
-            "head_sha": commit_sha,
-        }
+        outputs = parse_key_value_file(output_path)
+        assert outputs["approved"] == "true"
+        assert outputs["head_sha"] == commit_sha
     # note (fengxiaohu): PR approval covers new heads, but must not authorize stale workflow reruns.
     assert not approval.has_authorized_approval_label(
         "token", repository.full_name, 42, HEAD_SHA
@@ -1154,12 +1171,15 @@ def test_migrated_workflows_trigger_on_pull_request_target_and_isolate_hf_token(
     )
     assert prefetch_checkout["with"]["ref"] == "${{ github.sha }}"
     for job_name, job in omni_workflow["jobs"].items():
-        if job_name != "prefetch-weights":
+        if job_name == "prefetch-weights":
+            pass
+        elif job_name == "secbot-gate":
+            assert job.get("uses") == "./.github/workflows/_secbot-gate.yml"
+            assert "HF_TOKEN" not in yaml.safe_dump(job)
+        else:
             assert "secrets" not in job and "HF_TOKEN" not in yaml.safe_dump(
                 job
             ), job_name
-        else:
-            pass
     for relative_path in REUSABLE_WORKFLOWS:
         raw_text = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
         assert "HF_TOKEN" not in raw_text and "secrets." not in raw_text, relative_path
@@ -1229,3 +1249,376 @@ def test_mac_ci_gates_jobs_and_blocks_cache_writes_on_pull_request_target(
             and "has_voxt_helper_changes == 'true'" in step_condition
             and "github.workflow != 'Mac CI'" in step_condition
         ), step_name
+
+
+@pytest.mark.parametrize(
+    ("configured_mode", "expected_mode"),
+    [
+        (None, "pr"),
+        ("", "pr"),
+        ("pr", "pr"),
+        ("COMMIT", "commit"),
+        ("typo", "commit"),
+    ],
+)
+def test_parse_approval_mode_defaults_to_pr_and_fails_closed_on_unknown(
+    approval_module: ModuleType,
+    configured_mode: str | None,
+    expected_mode: str,
+) -> None:
+    resolved_mode = approval_module.parse_approval_mode(configured_mode)
+
+    assert resolved_mode == expected_mode
+
+
+@pytest.mark.parametrize(
+    ("secbot_state", "with_label", "with_human_override", "expected_approved"),
+    [
+        ("success", True, False, True),
+        ("failure", True, False, False),
+        ("error", True, False, False),
+        ("failure", True, True, True),
+        ("success", False, False, False),
+        ("success", False, True, False),
+        (None, True, True, True),
+        (None, True, False, False),
+    ],
+)
+def test_commit_mode_requires_authorized_label_and_secbot_or_human_override(
+    approval_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    secbot_state: str | None,
+    with_label: bool,
+    with_human_override: bool,
+    expected_approved: bool,
+) -> None:
+    pull_request, _ = make_pull_request(
+        initial_labels=(
+            ("run-unit-test-ci-only", "ci-approved")
+            if with_label
+            else ("run-unit-test-ci-only",)
+        )
+    )
+    if with_label:
+        pull_request.label_events.append(make_label_event("maintainer"))
+    else:
+        pass
+    repository = FakeRepository({"maintainer": "write"}, [], pull_request)
+    commit_statuses: list[dict[str, object]] = []
+    if with_human_override:
+        commit_statuses.append(
+            {
+                "context": approval_module.build_force_override_context(42, BASE_SHA),
+                "state": "success",
+                "creator": {"login": "github-actions[bot]"},
+            }
+        )
+    else:
+        pass
+    repository.statuses[HEAD_SHA] = commit_statuses
+    monkeypatch.setattr(approval_module, "github_api_json", repository.github_api_json)
+
+    approved, needs_secbot, reason = approval_module.evaluate_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="commit",
+        base_sha=BASE_SHA,
+        secbot_verdict_state=secbot_state,
+    )
+
+    assert approved is expected_approved
+    assert needs_secbot is (
+        with_label and not with_human_override and secbot_state is None
+    )
+    assert reason.startswith("mode=commit:")
+
+
+def test_force_override_is_isolated_by_pr_number_base_sha_and_rejects_unscoped_context(
+    approval_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pull_request, _ = make_pull_request(
+        initial_labels=("run-unit-test-ci-only", "ci-approved")
+    )
+    pull_request.label_events.append(make_label_event("maintainer"))
+    repository = FakeRepository({"maintainer": "write"}, [], pull_request)
+    other_base_sha = "d" * 40
+    repository.statuses[HEAD_SHA] = [
+        {
+            "context": "ci/run-ci-approved",
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        },
+        {
+            "context": approval_module.build_force_override_context(99, BASE_SHA),
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        },
+        {
+            "context": approval_module.build_force_override_context(42, other_base_sha),
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        },
+    ]
+    monkeypatch.setattr(approval_module, "github_api_json", repository.github_api_json)
+
+    approved_wrong_scope, _ = approval_module.has_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="commit",
+        base_sha=BASE_SHA,
+        secbot_verdict_state="failure",
+    )
+
+    assert (
+        approved_wrong_scope is False
+    ), "Expected unscoped, cross-PR, and stale-base overrides not to approve PR #42"
+
+    repository.statuses[HEAD_SHA].append(
+        {
+            "context": approval_module.build_force_override_context(42, BASE_SHA),
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        }
+    )
+    approved_exact_scope, _ = approval_module.has_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="commit",
+        base_sha=BASE_SHA,
+        secbot_verdict_state="failure",
+    )
+
+    assert (
+        approved_exact_scope is True
+    ), "Expected exact 4-tuple override to approve matching (repo, PR, base_sha, head_sha)"
+
+
+def test_pr_mode_shadow_requests_secbot_without_blocking_approval(
+    approval_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pull_request, _ = make_pull_request(
+        initial_labels=("run-unit-test-ci-only", "ci-approved")
+    )
+    pull_request.label_events.append(make_label_event("maintainer"))
+    repository = FakeRepository({"maintainer": "write"}, [], pull_request)
+    monkeypatch.setattr(approval_module, "github_api_json", repository.github_api_json)
+
+    approved, needs_secbot, _ = approval_module.evaluate_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="pr",
+        base_sha=BASE_SHA,
+        shadow_audit=True,
+    )
+
+    assert approved is True
+    assert needs_secbot is True
+
+
+def test_ordinary_approve_ci_adds_label_only_and_force_posts_four_tuple_override(
+    slash_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(slash_module, "load_permissions", lambda username: None)
+    monkeypatch.setattr(slash_module.github, "GithubException", FakeGithubException)
+    monkeypatch.setenv("CI_APPROVAL_MODE", "commit")
+    pull_request, comment = make_pull_request()
+    workflow_run = FakeWorkflowRun(10, skipped_for_approval=True)
+    repository = FakeRepository({"maintainer": "write"}, [workflow_run], pull_request)
+    approval = sys.modules["pr_ci_approval"]
+    monkeypatch.setattr(approval, "github_api_json", repository.github_api_json)
+
+    assert (
+        slash_module.handle_approve_ci(
+            repository=repository,
+            pull_request=pull_request,
+            comment=comment,
+            user_login="maintainer",
+            actor_login="maintainer",
+            comment_action="created",
+        )
+        is True
+    )
+    assert "ci-approved" in pull_request.labels
+    assert workflow_run.full_reruns == 1
+    assert repository.statuses == {}
+
+    approved_on_failure, reason = approval.has_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="commit",
+        base_sha=BASE_SHA,
+        secbot_verdict_state="failure",
+    )
+    assert approved_on_failure is False
+    assert "--force" in reason
+
+    assert (
+        slash_module.approve_pull_request_ci(
+            repository=repository,
+            pull_request=pull_request,
+            comment=comment,
+            user_login="maintainer",
+            actor_login="maintainer",
+            comment_action="created",
+            expected_sha=HEAD_SHA[:12],
+            force=True,
+        )
+        is True
+    )
+    expected_context = approval.build_force_override_context(42, BASE_SHA)
+    assert any(
+        entry.get("context") == expected_context and entry.get("state") == "success"
+        for entry in repository.statuses[HEAD_SHA]
+    )
+    approved_after_force, _ = approval.has_mode_approval(
+        "token",
+        repository.full_name,
+        42,
+        HEAD_SHA,
+        approval_mode="commit",
+        base_sha=BASE_SHA,
+        secbot_verdict_state="failure",
+    )
+    assert approved_after_force is True
+
+
+def test_parse_approve_ci_arguments_validates_force_and_sha_prefix(
+    slash_module: ModuleType,
+) -> None:
+    assert slash_module.parse_approve_ci_arguments([]) == (None, False)
+    assert slash_module.parse_approve_ci_arguments(["abc1234", "--force"]) == (
+        "abc1234",
+        True,
+    )
+    with pytest.raises(ValueError, match="--force requires"):
+        slash_module.parse_approve_ci_arguments(["--force"])
+
+
+def test_entry_workflows_and_slash_handler_wire_synchronous_secbot_gate() -> None:
+    for relative_path in ENTRY_WORKFLOWS:
+        workflow = load_workflow(relative_path)
+        top_permissions = workflow.get("permissions", {})
+        assert "id-token" not in top_permissions, relative_path
+        secbot_job = workflow["jobs"]["secbot-gate"]
+        assert (
+            secbot_job["uses"] == "./.github/workflows/_secbot-gate.yml"
+        ), relative_path
+        assert secbot_job.get("secrets") == "inherit", relative_path
+        assert secbot_job.get("permissions") == {
+            "contents": "read",
+            "pull-requests": "write",
+            "statuses": "read",
+        }, relative_path
+        preflight = workflow["jobs"]["preflight"]
+        assert "secbot-gate" in preflight.get("needs", []), relative_path
+        preflight_steps = preflight["steps"]
+        approval_step = next(
+            step
+            for step in preflight_steps
+            if step.get("name") == "Check PR CI approval"
+        )
+        env = approval_step.get("env", {})
+        assert (
+            env.get("CI_APPROVAL_MODE") == "${{ vars.CI_APPROVAL_MODE }}"
+        ), relative_path
+        assert (
+            env.get("SECBOT_VERDICT_STATE")
+            == "${{ needs.secbot-gate.outputs.verdict_state }}"
+        ), relative_path
+        for step in preflight_steps:
+            run_script = str(step.get("run", ""))
+            assert "${{ steps.pr.outputs.labels }}" not in run_script, (
+                relative_path,
+                step.get("name"),
+            )
+
+    slash_workflow = load_workflow(".github/workflows/slash-command-handler.yml")
+    assert slash_workflow["permissions"]["statuses"] == "write"
+    assert "id-token" not in slash_workflow["permissions"]
+    handler_step = next(
+        step
+        for step in slash_workflow["jobs"]["slash_command"]["steps"]
+        if step.get("name") == "Handle Slash Command"
+    )
+    handler_env = handler_step.get("env", {})
+    assert handler_env.get("CI_APPROVAL_MODE") == "${{ vars.CI_APPROVAL_MODE }}"
+
+
+def test_secbot_gate_reusable_workflow_enforces_split_job_privilege_isolation() -> None:
+    relative_path = ".github/workflows/_secbot-gate.yml"
+    raw_text = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
+    workflow = load_workflow(relative_path)
+    triggers = workflow.get(True) or workflow.get("on")
+
+    assert "workflow_call" in triggers
+    assert workflow["permissions"] == {}
+    assert "HF_TOKEN" not in raw_text
+    assert "<!-- secbot-gate-hint -->" in raw_text
+    assert (
+        'SECBOT_REQUIRE_OSV: "1"' in raw_text or "SECBOT_REQUIRE_OSV: '1'" in raw_text
+    )
+    assert "sha256sum -c -" in raw_text
+
+    precheck_job = workflow["jobs"]["precheck"]
+    ingest_job = workflow["jobs"]["ingest"]
+    audit_job = workflow["jobs"]["audit"]
+    finalize_job = workflow["jobs"]["finalize"]
+
+    assert "environment" not in precheck_job and "RADIXARK" not in yaml.safe_dump(
+        precheck_job
+    )
+    assert ingest_job["environment"] == "secbot-ingest"
+    assert "Verify LLM keys are absent in ingest" in yaml.safe_dump(ingest_job)
+    assert "aes-256-cbc" in yaml.safe_dump(
+        ingest_job
+    ) and "aes-256-cbc" in yaml.safe_dump(audit_job)
+    assert audit_job["permissions"] == {}
+    assert audit_job["environment"] == "secbot-audit"
+    assert "osv-scanner" not in yaml.safe_dump(audit_job)
+    assert finalize_job["permissions"] == {"pull-requests": "write"}
+    assert "RADIXARK" not in yaml.safe_dump(finalize_job)
+    assert ".result" not in yaml.safe_dump(triggers)
+
+    for job_name, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            uses = str(step.get("uses", ""))
+            if uses:
+                pinned_ref = uses.split("@", 1)[1].split()[0]
+                assert len(pinned_ref) == 40 and all(
+                    character in "0123456789abcdef" for character in pinned_ref
+                ), (job_name, uses)
+            else:
+                pass
+
+
+def test_rerun_matching_workflows_allows_full_rerun_when_ci_approved_in_commit_mode(
+    slash_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CI_APPROVAL_MODE", "commit")
+    pull_request, _ = make_pull_request(
+        initial_labels=("run-unit-test-ci-only", "ci-approved")
+    )
+    pull_request.label_events.append(make_label_event("maintainer"))
+    workflow_run = FakeWorkflowRun(10, skipped_for_approval=False)
+    repository = FakeRepository({"maintainer": "write"}, [workflow_run], pull_request)
+    monkeypatch.setattr(
+        sys.modules["pr_ci_approval"], "github_api_json", repository.github_api_json
+    )
+
+    slash_module.rerun_matching_workflows(repository, pull_request)
+
+    assert (workflow_run.full_reruns, workflow_run.failed_reruns) == (1, 0)

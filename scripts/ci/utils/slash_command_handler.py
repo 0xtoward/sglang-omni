@@ -8,17 +8,25 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
 import github
 from github import Auth, Github
 from pr_ci_approval import (
+    APPROVAL_CREATOR,
     APPROVAL_LABEL,
+    DEFAULT_APPROVAL_MODE,
     PULL_REQUEST_EVENTS,
     SKIP_UNAPPROVED_STEP_NAME,
+    build_force_override_context,
     check_login_can_approve,
+    fetch_commit_statuses,
     has_authorized_approval_label,
+    has_force_override,
+    is_full_commit_sha,
+    parse_approval_mode,
 )
 from resolve_ci_labels import (
     GATED_WORKFLOWS,
@@ -197,6 +205,36 @@ def is_run_skipped_for_approval(
     return False
 
 
+def parse_approve_ci_arguments(arguments: list[str]) -> tuple[str | None, bool]:
+    """Parse optional commit SHA prefix and --force flag for /approve-ci."""
+    expected_sha: str | None = None
+    force = False
+    for argument in arguments:
+        if argument == "--force":
+            if force:
+                raise ValueError(
+                    "Usage: /approve-ci [sha] [--force] (duplicate --force flag)."
+                )
+            else:
+                force = True
+        elif argument.startswith("-"):
+            raise ValueError(
+                f"Usage: /approve-ci [sha] [--force] (unknown option {argument!r})."
+            )
+        elif expected_sha is not None:
+            raise ValueError(
+                "Usage: /approve-ci [sha] [--force] (pass at most one commit SHA prefix)."
+            )
+        else:
+            expected_sha = argument
+    if force and expected_sha is None:
+        raise ValueError(
+            "Usage: /approve-ci <sha> --force (--force requires an explicit commit SHA prefix)."
+        )
+    else:
+        return expected_sha, force
+
+
 def approve_pull_request_ci(
     repository: github.Repository.Repository,
     pull_request: github.PullRequest.PullRequest,
@@ -205,6 +243,7 @@ def approve_pull_request_ci(
     actor_login: str,
     comment_action: str,
     expected_sha: str | None = None,
+    force: bool = False,
 ) -> bool:
     """Verify the approving comment, then authorize this PR and its future commits."""
     token = get_env_var("GITHUB_TOKEN")
@@ -272,38 +311,80 @@ def approve_pull_request_ci(
     else:
         pass
 
-    if APPROVAL_LABEL in {label.name for label in pull_request.get_labels()}:
-        if has_authorized_approval_label(
-            token, repository.full_name, pull_request.number, head_sha
-        ):
-            return True
-        else:
-            # note (fengxiaohu): replacing an unauthorized label records the trusted command actor.
-            pull_request.remove_from_labels(APPROVAL_LABEL)
+    base_sha = getattr(getattr(pull_request, "base", None), "sha", "") or ""
+    if force and not is_full_commit_sha(base_sha):
+        pull_request.create_issue_comment(
+            "PR was not force-approved for CI: missing valid PR base SHA to bind the override."
+        )
+        comment.create_reaction("confused")
+        return False
     else:
         pass
-    try:
-        repository.get_label(APPROVAL_LABEL)
-    except github.GithubException as error:
-        if error.status != 404:
-            raise
+
+    label_added = False
+    if APPROVAL_LABEL in {label.name for label in pull_request.get_labels()}:
+        if not has_authorized_approval_label(
+            token, repository.full_name, pull_request.number, head_sha
+        ):
+            # note (fengxiaohu): replacing an unauthorized label records the trusted command actor.
+            pull_request.remove_from_labels(APPROVAL_LABEL)
         else:
-            try:
-                repository.create_label(
-                    name=APPROVAL_LABEL,
-                    color="0e8a16",
-                    description="Maintainer CI approval for this PR and future commits",
-                )
-            except github.GithubException as create_error:
-                if create_error.status != 422:
-                    raise
-                else:
-                    # note (fengxiaohu): another approval command may have created the label.
-                    repository.get_label(APPROVAL_LABEL)
-    pull_request.add_to_labels(APPROVAL_LABEL)
-    print(
-        f"Approved PR #{pull_request.number} and future commits for CI by {user_login}."
-    )
+            pass
+    else:
+        pass
+    if APPROVAL_LABEL not in {label.name for label in pull_request.get_labels()}:
+        try:
+            repository.get_label(APPROVAL_LABEL)
+        except github.GithubException as error:
+            if error.status != 404:
+                raise
+            else:
+                try:
+                    repository.create_label(
+                        name=APPROVAL_LABEL,
+                        color="0e8a16",
+                        description="Maintainer CI approval for this PR and future commits",
+                    )
+                except github.GithubException as create_error:
+                    if create_error.status != 422:
+                        raise
+                    else:
+                        # note (fengxiaohu): another approval command may have created the label.
+                        repository.get_label(APPROVAL_LABEL)
+        pull_request.add_to_labels(APPROVAL_LABEL)
+        label_added = True
+    else:
+        pass
+
+    # note (0xtoward): only explicit /approve-ci <sha> --force posts a 4-tuple-bound override status so ordinary /approve-ci never bypasses sec-bot and overrides never leak across PRs or base retargets.
+    if force:
+        statuses = fetch_commit_statuses(token, repository.full_name, head_sha)
+        already_overridden = has_force_override(
+            token,
+            repository.full_name,
+            pull_request.number,
+            base_sha,
+            head_sha,
+            statuses=statuses,
+        )
+        if not already_overridden:
+            description = f"CI force-approved by {user_login}"[:140]
+            repository.get_commit(head_sha).create_status(
+                state="success",
+                context=build_force_override_context(pull_request.number, base_sha),
+                description=description,
+            )
+        else:
+            pass
+    else:
+        pass
+
+    if label_added:
+        print(
+            f"Approved PR #{pull_request.number} and future commits for CI by {user_login}."
+        )
+    else:
+        pass
     return True
 
 
@@ -417,6 +498,7 @@ def rerun_matching_workflows(
     pr: github.PullRequest.PullRequest,
     full_rerun_workflows: frozenset[str] | None = None,
     only_approval_skipped: bool = False,
+    allow_pending_secbot: bool = False,
 ) -> RerunOutcome:
     head_sha = pr.head.sha
     live_pull_request = gh_repo.get_pull(pr.number)
@@ -439,13 +521,14 @@ def rerun_matching_workflows(
             get_env_var("GITHUB_TOKEN"), gh_repo.full_name, live_pull_request.user.login
         )
     )
-    pr_approved = (
-        not requires_approval
-        or same_repo_approved
-        or has_authorized_approval_label(
-            get_env_var("GITHUB_TOKEN"), gh_repo.full_name, pr.number, head_sha
+    token = get_env_var("GITHUB_TOKEN")
+    if not requires_approval or same_repo_approved:
+        pr_approved = True
+    else:
+        # note (0xtoward): managed reruns always execute a full workflow rerun, so synchronous secbot-gate still gates self-hosted jobs on commit mode.
+        pr_approved = has_authorized_approval_label(
+            token, gh_repo.full_name, pr.number, head_sha
         )
-    )
     latest_runs: dict[int, github.WorkflowRun.WorkflowRun] = {}
     for run in sorted(runs, key=run_selection_priority, reverse=True):
         latest_runs.setdefault(run.workflow_id, run)
@@ -609,6 +692,7 @@ def handle_approve_ci(
     actor_login: str,
     comment_action: str,
     expected_sha: str | None = None,
+    force: bool = False,
 ) -> bool:
     """Approve this PR and future commits, then rerun workflows waiting on approval."""
     ok = approve_pull_request_ci(
@@ -619,6 +703,7 @@ def handle_approve_ci(
         actor_login=actor_login,
         comment_action=comment_action,
         expected_sha=expected_sha,
+        force=force,
     )
     if not ok:
         return False
@@ -632,6 +717,7 @@ def handle_approve_ci(
         pull_request,
         full_rerun_workflows=workflows_to_rerun,
         only_approval_skipped=True,
+        allow_pending_secbot=True,
     )
     if outcome.active_workflows or outcome.rejected_workflows:
         details: list[str] = []
@@ -695,14 +781,12 @@ def main() -> None:
     command, *label_arguments = comment_body.split("\n")[0].split()
 
     if command == "/approve-ci":
-        if len(label_arguments) > 1:
-            pr.create_issue_comment(
-                "Usage: /approve-ci [sha] (pass at most one commit SHA prefix)."
-            )
+        try:
+            expected_sha, force = parse_approve_ci_arguments(label_arguments)
+        except ValueError as error:
+            pr.create_issue_comment(str(error))
             comment.create_reaction("confused")
             return
-        else:
-            expected_sha = label_arguments[0] if label_arguments else None
         handle_approve_ci(
             repository=repo,
             pull_request=pr,
@@ -711,6 +795,7 @@ def main() -> None:
             actor_login=actor_login,
             comment_action=comment_action,
             expected_sha=expected_sha,
+            force=force,
         )
         return
     else:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify per-PR CI approval before running self-hosted PR jobs."""
+"""Verify per-PR CI approval and per-commit Sec-Bot authorization before self-hosted jobs."""
 
 from __future__ import annotations
 
@@ -17,6 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APPROVAL_LABEL = "ci-approved"
+APPROVAL_CONTEXT = "ci/run-ci-approved"
+DEFAULT_APPROVAL_MODE = "pr"
+STRICT_APPROVAL_MODE = "commit"
+VALID_APPROVAL_MODES = frozenset({DEFAULT_APPROVAL_MODE, STRICT_APPROVAL_MODE})
+TERMINAL_SECBOT_FAILURE_STATES = frozenset({"failure", "error"})
 APPROVAL_CREATOR = "github-actions[bot]"
 APPROVER_REPO_PERMISSIONS = frozenset({"write", "maintain", "admin"})
 PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
@@ -32,6 +37,39 @@ def is_pull_request_event(event_name: str | None) -> bool:
 
 def is_full_commit_sha(value: object) -> bool:
     return isinstance(value, str) and SHA_PATTERN.fullmatch(value) is not None
+
+
+def build_force_override_context(pull_number: int, base_sha: str) -> str:
+    """Bind a human --force override status strictly to (pull_number, base_sha)."""
+    if pull_number <= 0 or not is_full_commit_sha(base_sha):
+        raise ValueError(
+            f"Expected positive pull_number and 40-char base_sha, got ({pull_number}, {base_sha!r})."
+        )
+    else:
+        return f"{APPROVAL_CONTEXT}/pr-{pull_number}/{base_sha.lower()}"
+
+
+def parse_approval_mode(configured_mode: str | None) -> str:
+    """Resolve CI_APPROVAL_MODE, defaulting unset to pr and unknown values to commit."""
+    if configured_mode is None or not configured_mode.strip():
+        return DEFAULT_APPROVAL_MODE
+    else:
+        pass
+    normalized = configured_mode.strip().lower()
+    if normalized in VALID_APPROVAL_MODES:
+        return normalized
+    else:
+        print(
+            f"Warning: unknown CI_APPROVAL_MODE {configured_mode!r}; failing closed to {STRICT_APPROVAL_MODE}."
+        )
+        return STRICT_APPROVAL_MODE
+
+
+def parse_bool_flag(raw_value: str | None) -> bool:
+    if raw_value is None:
+        return False
+    else:
+        return raw_value.strip().lower() in {"1", "true", "yes"}
 
 
 def user_can_approve(
@@ -96,6 +134,94 @@ def fetch_collaborator_permission(
             return None
     else:
         return None
+
+
+def fetch_commit_statuses(
+    token: str, repository: str, commit_sha: str
+) -> list[Mapping[str, object]]:
+    """Fetch paginated commit statuses in newest-first GitHub API order."""
+    statuses: list[Mapping[str, object]] = []
+    page = 1
+    while True:
+        payload = github_api_json(
+            token,
+            repository,
+            f"/commits/{commit_sha}/statuses",
+            {"per_page": "100", "page": str(page)},
+        )
+        if not isinstance(payload, list):
+            raise RuntimeError(f"Expected commit statuses for {commit_sha[:12]}.")
+        else:
+            pass
+        statuses.extend(item for item in payload if isinstance(item, Mapping))
+        if len(payload) < 100:
+            break
+        else:
+            page += 1
+    return statuses
+
+
+def latest_trusted_status_state(
+    statuses: list[Mapping[str, object]],
+    *,
+    context: str,
+    allowed_creators: frozenset[str],
+) -> str | None:
+    if not allowed_creators:
+        return None
+    else:
+        pass
+    target_context = context.lower()
+    for status in statuses:
+        status_context = status.get("context")
+        creator = status.get("creator")
+        creator_login = creator.get("login") if isinstance(creator, Mapping) else None
+        state = status.get("state")
+        if (
+            isinstance(status_context, str)
+            and status_context.lower() == target_context
+            and isinstance(creator_login, str)
+            and creator_login.lower() in allowed_creators
+            and isinstance(state, str)
+        ):
+            return state.lower()
+        else:
+            pass
+    return None
+
+
+def has_force_override(
+    token: str,
+    repository: str,
+    pull_number: int,
+    base_sha: str,
+    head_sha: str,
+    *,
+    statuses: list[Mapping[str, object]] | None = None,
+) -> bool:
+    """Check for a trusted human --force override bound to (repo, PR, base_sha, head_sha)."""
+    if (
+        pull_number <= 0
+        or not is_full_commit_sha(base_sha)
+        or not is_full_commit_sha(head_sha)
+    ):
+        return False
+    else:
+        pass
+    active_statuses = (
+        statuses
+        if statuses is not None
+        else fetch_commit_statuses(token, repository, head_sha)
+    )
+    scoped_context = build_force_override_context(pull_number, base_sha)
+    return (
+        latest_trusted_status_state(
+            active_statuses,
+            context=scoped_context,
+            allowed_creators=frozenset({APPROVAL_CREATOR.lower()}),
+        )
+        == "success"
+    )
 
 
 def has_authorized_approval_label(
@@ -164,6 +290,102 @@ def has_authorized_approval_label(
         return check_login_can_approve(token, repository, actor_login)
 
 
+def evaluate_mode_approval(
+    token: str,
+    repository: str,
+    pull_number: int,
+    head_sha: str,
+    *,
+    approval_mode: str,
+    base_sha: str = "",
+    secbot_verdict_state: str | None = None,
+    shadow_audit: bool = False,
+) -> tuple[bool, bool, str]:
+    """Evaluate PR authorization returning (approved, needs_secbot, reason)."""
+    if approval_mode == DEFAULT_APPROVAL_MODE:
+        label_approved = has_authorized_approval_label(
+            token, repository, pull_number, head_sha
+        )
+        needs_shadow = label_approved and shadow_audit and not secbot_verdict_state
+        return (
+            label_approved,
+            needs_shadow,
+            f"mode=pr: authorized {APPROVAL_LABEL} label on current PR head: {label_approved}",
+        )
+    else:
+        pass
+
+    if not has_authorized_approval_label(token, repository, pull_number, head_sha):
+        return (
+            False,
+            False,
+            f"mode=commit: PR lacks authorized {APPROVAL_LABEL} label",
+        )
+    else:
+        pass
+
+    if not is_full_commit_sha(base_sha):
+        return (
+            False,
+            False,
+            "mode=commit: missing valid PR base SHA; refusing unscoped approval",
+        )
+    else:
+        pass
+
+    if has_force_override(token, repository, pull_number, base_sha, head_sha):
+        return (
+            True,
+            False,
+            f"mode=commit: commit carries human 4-tuple {APPROVAL_CONTEXT} override",
+        )
+    else:
+        pass
+
+    normalized_state = (secbot_verdict_state or "").strip().lower()
+    if normalized_state == "success":
+        return (
+            True,
+            False,
+            f"mode=commit: {APPROVAL_LABEL} label + sec-bot audit success",
+        )
+    elif normalized_state:
+        return (
+            False,
+            False,
+            f"mode=commit: sec-bot audit reported {normalized_state}; requires /approve-ci {head_sha[:12]} --force",
+        )
+    else:
+        return (
+            False,
+            True,
+            f"mode=commit: awaiting synchronous sec-bot audit for {head_sha[:12]}",
+        )
+
+
+def has_mode_approval(
+    token: str,
+    repository: str,
+    pull_number: int,
+    head_sha: str,
+    *,
+    approval_mode: str,
+    base_sha: str = "",
+    secbot_verdict_state: str | None = None,
+) -> tuple[bool, str]:
+    """Evaluate PR authorization under pr (label) or commit (label plus sec-bot) mode."""
+    approved, _, reason = evaluate_mode_approval(
+        token,
+        repository,
+        pull_number,
+        head_sha,
+        approval_mode=approval_mode,
+        base_sha=base_sha,
+        secbot_verdict_state=secbot_verdict_state,
+    )
+    return approved, reason
+
+
 def load_event_payload() -> Mapping[str, object]:
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     if not event_path:
@@ -182,6 +404,7 @@ def load_event_payload() -> Mapping[str, object]:
 class PullRequestEventMetadata:
     pull_number: int
     head_sha: str
+    base_sha: str
     author_login: str
     head_repo_full_name: str | None
 
@@ -196,6 +419,7 @@ def extract_pull_request_metadata(
         pass
     number = pull_request.get("number")
     head = pull_request.get("head")
+    base = pull_request.get("base")
     user = pull_request.get("user")
     if (
         not isinstance(number, int)
@@ -212,6 +436,9 @@ def extract_pull_request_metadata(
     else:
         pass
     assert isinstance(head_sha, str)
+    raw_base_sha = base.get("sha") if isinstance(base, Mapping) else None
+    base_sha = raw_base_sha if is_full_commit_sha(raw_base_sha) else ""
+    assert isinstance(base_sha, str)
     head_repo = head.get("repo")
     head_repo_full_name: str | None = None
     if isinstance(head_repo, Mapping):
@@ -225,6 +452,7 @@ def extract_pull_request_metadata(
     return PullRequestEventMetadata(
         pull_number=number,
         head_sha=head_sha,
+        base_sha=base_sha,
         author_login=author_login,
         head_repo_full_name=head_repo_full_name,
     )
@@ -274,16 +502,35 @@ def check_login_can_approve(token: str, repository: str, username: str) -> bool:
 
 def run_check_approval(output_path: Path) -> int:
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    approval_mode = parse_approval_mode(os.environ.get("CI_APPROVAL_MODE"))
     if not is_pull_request_event(event_name):
         commit_sha = os.environ.get("GITHUB_SHA", "")
         if event_name in NON_PR_AUTO_APPROVE_EVENTS:
             append_github_outputs(
-                output_path, {"approved": "true", "head_sha": commit_sha}
+                output_path,
+                {
+                    "approved": "true",
+                    "needs_secbot": "false",
+                    "head_sha": commit_sha,
+                    "base_sha": "",
+                    "pr_number": "0",
+                    "approval_mode": approval_mode,
+                    "reason": f"{event_name} pre-approved",
+                },
             )
             print(f"{event_name} event is pre-approved ({commit_sha}).")
         else:
             append_github_outputs(
-                output_path, {"approved": "false", "head_sha": commit_sha}
+                output_path,
+                {
+                    "approved": "false",
+                    "needs_secbot": "false",
+                    "head_sha": commit_sha,
+                    "base_sha": "",
+                    "pr_number": "0",
+                    "approval_mode": approval_mode,
+                    "reason": f"unsupported event {event_name or 'empty'}",
+                },
             )
             print(f"Unsupported event {event_name or '<empty>'} is not approved.")
         return 0
@@ -296,7 +543,16 @@ def run_check_approval(output_path: Path) -> int:
     if event_name == "pull_request":
         # note (0xtoward): all self-hosted PR workflows now trigger on pull_request_target; fail closed if pull_request still runs.
         append_github_outputs(
-            output_path, {"approved": "false", "head_sha": metadata.head_sha}
+            output_path,
+            {
+                "approved": "false",
+                "needs_secbot": "false",
+                "head_sha": metadata.head_sha,
+                "base_sha": metadata.base_sha,
+                "pr_number": str(metadata.pull_number),
+                "approval_mode": approval_mode,
+                "reason": "pull_request event is not approved; use pull_request_target",
+            },
         )
         print(
             f"pull_request event for PR #{metadata.pull_number} "
@@ -322,23 +578,38 @@ def run_check_approval(output_path: Path) -> int:
         author_can_approve=author_can_approve,
     ):
         is_approved = True
+        needs_secbot = False
         reason = f"same-repo PR owned by {metadata.author_login}"
     else:
-        is_approved = has_authorized_approval_label(
-            token, repository, metadata.pull_number, metadata.head_sha
+        secbot_verdict_state = os.environ.get("SECBOT_VERDICT_STATE", "").strip()
+        shadow_audit = parse_bool_flag(os.environ.get("SECBOT_SHADOW"))
+        is_approved, needs_secbot, reason = evaluate_mode_approval(
+            token,
+            repository,
+            metadata.pull_number,
+            metadata.head_sha,
+            approval_mode=approval_mode,
+            base_sha=metadata.base_sha,
+            secbot_verdict_state=secbot_verdict_state or None,
+            shadow_audit=shadow_audit,
         )
-        reason = f"authorized {APPROVAL_LABEL} label on current PR head: {is_approved}"
 
+    single_line_reason = " ".join(reason.splitlines()).strip()
     append_github_outputs(
         output_path,
         {
             "approved": "true" if is_approved else "false",
+            "needs_secbot": "true" if needs_secbot else "false",
+            "pr_number": str(metadata.pull_number),
+            "base_sha": metadata.base_sha,
             "head_sha": metadata.head_sha,
+            "approval_mode": approval_mode,
+            "reason": single_line_reason,
         },
     )
     print(
         f"PR #{metadata.pull_number} approval check: "
-        f"approved={is_approved} ({reason})."
+        f"approved={is_approved} needs_secbot={needs_secbot} ({reason})."
     )
     return 0
 
