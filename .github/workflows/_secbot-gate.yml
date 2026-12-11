@@ -12,16 +12,16 @@ on:
     outputs:
       approved:
         description: "true when CI is authorized to proceed"
-        value: ${{ (jobs.precheck.result != 'success' || jobs.precheck.outputs.needs_secbot == 'true') && jobs.finalize.outputs.approved || jobs.precheck.outputs.approved }}
+        value: ${{ jobs.finalize.outputs.approved }}
       verdict_state:
         description: "Authoritative synchronous sec-bot verdict state (success, failure, or empty)"
-        value: ${{ (jobs.precheck.result != 'success' || jobs.precheck.outputs.needs_secbot == 'true') && jobs.finalize.outputs.verdict_state || '' }}
+        value: ${{ jobs.finalize.outputs.verdict_state }}
       head_sha:
         description: "PR head SHA bound to this gate evaluation"
-        value: ${{ jobs.precheck.outputs.head_sha }}
+        value: ${{ jobs.finalize.outputs.head_sha }}
       reason:
         description: "Single-line human-readable gate summary"
-        value: ${{ (jobs.precheck.result != 'success' || jobs.precheck.outputs.needs_secbot == 'true') && jobs.finalize.outputs.reason || jobs.precheck.outputs.reason }}
+        value: ${{ jobs.finalize.outputs.reason }}
 
 permissions: {}
 
@@ -195,7 +195,7 @@ jobs:
 
   finalize:
     needs: [precheck, ingest, audit]
-    if: always() && (needs.precheck.result != 'success' || needs.precheck.outputs.needs_secbot == 'true')
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
