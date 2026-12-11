@@ -9,6 +9,7 @@ jobs:
   secbot:
     uses: ./.github/workflows/_test-secbot-callee.yml
     with:
-      test_tag: ubuntu-direct-v2
+      test_tag: ubuntu-direct-v3
+    secrets: inherit
     permissions:
       contents: read
