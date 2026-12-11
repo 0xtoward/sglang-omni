@@ -1,26 +1,20 @@
 name: Sec-Bot Gate
 
-# Synchronous zero-checkout PR security gate on GitHub-hosted ubuntu-latest
-# (HuggingFace + PyTorch split-job privilege separation):
-#   1. precheck: read-only PR label / 4-tuple --force check (zero secrets)
-#   2. ingest:   main-only env secbot-ingest (SECBOT_REPO_READ_TOKEN + optional SECBOT_ARTIFACT_KEY, zero LLM keys)
-#   3. audit:    permissions: {} + main-only env secbot-audit (ONLY LLM keys + engine checkout, zero GitHub write)
-#   4. finalize: computes gate result; posts one deduplicated hint comment only on block
-
 on:
   workflow_call:
+    inputs:
+      dispatch_pr_number:
+        description: "Fork sandbox dispatch PR number (empty on normal pull_request_target)"
+        type: string
+        default: ""
     outputs:
       approved:
-        description: "true when CI is authorized to proceed"
         value: ${{ jobs.finalize.outputs.approved }}
       verdict_state:
-        description: "Authoritative synchronous sec-bot verdict state (success, failure, or empty)"
         value: ${{ jobs.finalize.outputs.verdict_state }}
       head_sha:
-        description: "PR head SHA bound to this gate evaluation"
         value: ${{ jobs.finalize.outputs.head_sha }}
       reason:
-        description: "Single-line human-readable gate summary"
         value: ${{ jobs.finalize.outputs.reason }}
 
 permissions: {}
@@ -54,7 +48,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CI_APPROVAL_MODE: ${{ vars.CI_APPROVAL_MODE }}
           SECBOT_SHADOW: ${{ vars.SECBOT_SHADOW }}
-        run: python .github/scripts/pr_ci_approval.py check-approval --github-output "${GITHUB_OUTPUT}"
+          DISPATCH_PR_NUMBER: ${{ inputs.dispatch_pr_number }}
+        run: |
+          if [ -n "${DISPATCH_PR_NUMBER}" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${DISPATCH_PR_NUMBER}" | jq '{pull_request: .}' > /tmp/pr_event.json
+            GITHUB_EVENT_NAME=pull_request_target GITHUB_EVENT_PATH=/tmp/pr_event.json \
+              python .github/scripts/pr_ci_approval.py check-approval --github-output "${GITHUB_OUTPUT}"
+          else
+            python .github/scripts/pr_ci_approval.py check-approval --github-output "${GITHUB_OUTPUT}"
+          fi
 
   ingest:
     needs: precheck
@@ -75,6 +77,7 @@ jobs:
             echo "::error::LLM API keys must not be exposed to ingest."
             exit 1
           fi
+          echo "CONFIDENTIALITY_OK: ingest has zero RadixArk keys"
 
       - name: Checkout secbot engine
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -120,7 +123,7 @@ jobs:
               -out /tmp/secbot-art/snapshot.bin \
               -pass env:SECBOT_ARTIFACT_KEY
             rm -f /tmp/secbot-snapshot.json
-            echo "Snapshot artifact sealed (AES-256-CBC PBKDF2)."
+            echo "CONFIDENTIALITY_OK: snapshot sealed with AES-256-CBC PBKDF2"
           else
             mv /tmp/secbot-snapshot.json /tmp/secbot-art/snapshot.json
           fi
