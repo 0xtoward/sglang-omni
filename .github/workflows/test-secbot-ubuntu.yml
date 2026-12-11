@@ -1,0 +1,11 @@
+name: Test SecBot Ubuntu Direct
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  secbot:
+    uses: ./.github/workflows/_test-secbot-callee.yml
+    with:
+      test_tag: ubuntu-direct-v1
