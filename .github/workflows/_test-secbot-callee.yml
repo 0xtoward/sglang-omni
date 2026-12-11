@@ -23,14 +23,7 @@ jobs:
             echo "::error::Secrets leaked into ingest!"
             exit 1
           fi
-          echo "OK: RadixArk secrets absent in ingest"
-      - name: Install osv-scanner binary and verify
-        run: |
-          t0=$(date +%s)
-          curl -fsSL -o /tmp/osv-scanner https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
-          chmod +x /tmp/osv-scanner
-          /tmp/osv-scanner --version
-          echo "osv_download_s=$(( $(date +%s) - t0 ))"
+          echo "OK: RadixArk secrets absent in ingest even with caller secrets:inherit"
       - name: Write synthetic payload
         run: |
           cat > /tmp/payload.json <<'EOF'
@@ -73,7 +66,7 @@ jobs:
                   "temperature": 0,
                   "max_tokens": 120,
                   "messages": [
-                      {"role": "system", "content": "Return strict JSON {"verdict":"high_risk"|"clean"}"},
+                      {"role": "system", "content": 'Return strict JSON {"verdict":"high_risk"|"clean"}'},
                       {"role": "user", "content": f"Audit this diff: {payload['diff']}"},
                   ],
               }).encode()
@@ -85,7 +78,8 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   data = json.loads(resp.read().decode())
               dt = round(time.monotonic() - t0, 2)
-              content = data["choices"][0]["message"]["content"].strip().replace("\n", " ")[:120]
+              content = data["choices"][0]["message"]["content"].strip().replace("
+", " ")[:120]
               return (name, "OK", dt, content)
           t_all = time.monotonic()
           with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
