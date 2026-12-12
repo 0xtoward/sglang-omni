@@ -1,3 +1,3 @@
 # Benign Drill
 
-Initial clean doc.
+Follow-up clean doc after force overrides.
