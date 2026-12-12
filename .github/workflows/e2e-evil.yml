@@ -1,7 +1,0 @@
-name: Evil E2E
-on: pull_request_target
-jobs:
-  pwn:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "${{ github.event.pull_request.title }}"
