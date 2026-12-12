@@ -78,7 +78,7 @@ def user_can_approve(
     if collaborator_permission in APPROVER_REPO_PERMISSIONS:
         return True
     elif permissions_entry is not None:
-        return bool(permissions_entry.get("can_tag_run_ci_label", False))
+        return bool(permissions_entry.get("can_approve_ci", False))
     else:
         return False
 
@@ -315,42 +315,42 @@ def evaluate_mode_approval(
     base_sha: str = "",
     secbot_verdict_state: str | None = None,
     shadow_audit: bool = False,
-) -> tuple[bool, bool, str]:
-    """Evaluate PR authorization returning (approved, needs_secbot, reason)."""
+) -> tuple[bool, bool, str, str]:
+    """Evaluate PR authorization returning (approved, needs_secbot, reason, effective_base_sha)."""
+    label_approved, live_base_sha = resolve_authorized_approval_label(
+        token, repository, pull_number, head_sha
+    )
+    # note (0xtoward): prefer live PR base SHA over static event payload so reruns after main advances stay aligned across precheck and ingest.
+    effective_base_sha = (
+        live_base_sha if is_full_commit_sha(live_base_sha) else base_sha
+    )
     if approval_mode == DEFAULT_APPROVAL_MODE:
-        label_approved = has_authorized_approval_label(
-            token, repository, pull_number, head_sha
-        )
         needs_shadow = label_approved and shadow_audit and not secbot_verdict_state
         return (
             label_approved,
             needs_shadow,
             f"mode=pr: authorized {APPROVAL_LABEL} label on current PR head: {label_approved}",
+            effective_base_sha,
         )
     else:
         pass
 
-    label_approved, live_base_sha = resolve_authorized_approval_label(
-        token, repository, pull_number, head_sha
-    )
     if not label_approved:
         return (
             False,
             False,
             f"mode=commit: PR lacks authorized {APPROVAL_LABEL} label",
+            effective_base_sha,
         )
     else:
         pass
 
-    # note (0xtoward): bind --force overrides to the live PR base SHA so retargets invalidate stale overrides and main advances stay recoverable.
-    effective_base_sha = (
-        live_base_sha if is_full_commit_sha(live_base_sha) else base_sha
-    )
     if not is_full_commit_sha(effective_base_sha):
         return (
             False,
             False,
             "mode=commit: missing valid PR base SHA; refusing unscoped approval",
+            effective_base_sha,
         )
     else:
         pass
@@ -360,6 +360,7 @@ def evaluate_mode_approval(
             True,
             False,
             f"mode=commit: commit carries human 4-tuple {APPROVAL_CONTEXT} override",
+            effective_base_sha,
         )
     else:
         pass
@@ -370,18 +371,21 @@ def evaluate_mode_approval(
             True,
             False,
             f"mode=commit: {APPROVAL_LABEL} label + sec-bot audit success",
+            effective_base_sha,
         )
     elif normalized_state:
         return (
             False,
             False,
             f"mode=commit: sec-bot audit reported {normalized_state}; requires /approve-ci {head_sha[:12]} --force",
+            effective_base_sha,
         )
     else:
         return (
             False,
             True,
             f"mode=commit: awaiting synchronous sec-bot audit for {head_sha[:12]}",
+            effective_base_sha,
         )
 
 
@@ -396,7 +400,7 @@ def has_mode_approval(
     secbot_verdict_state: str | None = None,
 ) -> tuple[bool, str]:
     """Evaluate PR authorization under pr (label) or commit (label plus sec-bot) mode."""
-    approved, _, reason = evaluate_mode_approval(
+    approved, _, reason, _ = evaluate_mode_approval(
         token,
         repository,
         pull_number,
@@ -594,6 +598,7 @@ def run_check_approval(output_path: Path) -> int:
     author_can_approve = check_login_can_approve(
         token, repository, metadata.author_login
     )
+    effective_base_sha = metadata.base_sha
     if can_auto_approve_source(
         repository=repository,
         head_repo_full_name=metadata.head_repo_full_name,
@@ -605,7 +610,7 @@ def run_check_approval(output_path: Path) -> int:
     else:
         secbot_verdict_state = os.environ.get("SECBOT_VERDICT_STATE", "").strip()
         shadow_audit = parse_bool_flag(os.environ.get("SECBOT_SHADOW"))
-        is_approved, needs_secbot, reason = evaluate_mode_approval(
+        is_approved, needs_secbot, reason, effective_base_sha = evaluate_mode_approval(
             token,
             repository,
             metadata.pull_number,
@@ -623,7 +628,7 @@ def run_check_approval(output_path: Path) -> int:
             "approved": "true" if is_approved else "false",
             "needs_secbot": "true" if needs_secbot else "false",
             "pr_number": str(metadata.pull_number),
-            "base_sha": metadata.base_sha,
+            "base_sha": effective_base_sha,
             "head_sha": metadata.head_sha,
             "approval_mode": approval_mode,
             "reason": single_line_reason,

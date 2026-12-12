@@ -263,7 +263,7 @@ def approve_pull_request_ci(
         print(f"Permission denied: {user_login} cannot approve CI.")
         pull_request.create_issue_comment(
             f"PR was not approved for CI: {user_login} lacks write access "
-            f"and can_tag_run_ci_label in {PERMISSIONS_FILE_PATH}."
+            f"and can_approve_ci in {PERMISSIONS_FILE_PATH}."
         )
         comment.create_reaction("confused")
         return False

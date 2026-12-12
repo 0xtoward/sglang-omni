@@ -52,7 +52,11 @@ jobs:
   secbot-gate:
     if: github.event_name == 'pull_request_target'
     uses: ./.github/workflows/_secbot-gate.yml
-    secrets: inherit
+    secrets:
+      SECBOT_REPO_READ_TOKEN: ${{ secrets.SECBOT_REPO_READ_TOKEN }}
+      SECBOT_ARTIFACT_KEY: ${{ secrets.SECBOT_ARTIFACT_KEY }}
+      RADIXARK_DEEPSEEK_API_KEY: ${{ secrets.RADIXARK_DEEPSEEK_API_KEY }}
+      RADIXARK_API_KEY: ${{ secrets.RADIXARK_API_KEY }}
     permissions:
       contents: read
       issues: read
