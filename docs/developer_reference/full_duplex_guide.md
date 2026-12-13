@@ -1333,6 +1333,17 @@ python -m benchmarks.metrics.statement_probe \
   python -m benchmarks.eval.benchmark_duplex_serving --profile minicpmo-native-pr2377
 ```
 
+To inspect GPU execution time and steady-state CUDA kernels without editing repository files on disk, wrap the launch with `benchmarks/metrics/cuda_step_probe.py`. It records per-call host and optional non-blocking CUDA event timings across subprocesses, triggers a conditional steady-state `torch.profiler` CUDA capture after warmup, and summarizes per-stream busy span, regex kernel groups, and top kernels:
+
+```bash
+python -m benchmarks.metrics.cuda_step_probe \
+  --target sglang_omni.models.dots_tts.flow_head:DotsTTSFlowHead.decode_batch \
+  --cuda-events --after-calls 55 --capture-calls 1 --min-batch-size 10 \
+  --group gemm='nvjet|gemm' --group norm='layer_norm|rms' \
+  --output-dir runs/dots-cuda-probe -- \
+  python -m sglang_omni.cli serve --config examples/configs/dots_tts_soar.yaml --model-path /path/to/model
+```
+
 (minicpm-o-45-on-one-h100)=
 
 **MiniCPM-o 4.5 on one H100**
