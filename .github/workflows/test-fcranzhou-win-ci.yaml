@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   pr-5303-on-3861:
     name: PR 5303 + PR 3861 (SQLite backup + restore on Windows)
@@ -34,7 +37,7 @@ jobs:
           git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
           cat <<'PY' > "$RUNNER_TEMP/resolve.py"
           import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], text=True).splitlines() if p]
+          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
           print("Conflicted files:", conflicts)
           unexpected = []
           for p in conflicts:
@@ -43,14 +46,14 @@ jobs:
                   subprocess.check_call(["git", "add", p])
                   subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
               elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], text=True))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], text=True))
+                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
+                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
                   merged = {**s2, **s3}
                   pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                   subprocess.check_call(["git", "add", p])
               elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], text=True).splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], text=True).splitlines()
+                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
+                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
                   seen = set(s2_lines)
                   out = list(s2_lines)
                   for line in s3_lines:
@@ -130,7 +133,7 @@ jobs:
           git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
           cat <<'PY' > "$RUNNER_TEMP/resolve.py"
           import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], text=True).splitlines() if p]
+          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
           print("Conflicted files:", conflicts)
           unexpected = []
           for p in conflicts:
@@ -139,14 +142,14 @@ jobs:
                   subprocess.check_call(["git", "add", p])
                   subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
               elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], text=True))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], text=True))
+                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
+                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
                   merged = {**s2, **s3}
                   pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                   subprocess.check_call(["git", "add", p])
               elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], text=True).splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], text=True).splitlines()
+                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
+                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
                   seen = set(s2_lines)
                   out = list(s2_lines)
                   for line in s3_lines:
@@ -238,7 +241,7 @@ jobs:
           git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
           cat <<'PY' > "$RUNNER_TEMP/resolve.py"
           import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], text=True).splitlines() if p]
+          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
           print("Conflicted files:", conflicts)
           unexpected = []
           for p in conflicts:
@@ -247,14 +250,14 @@ jobs:
                   subprocess.check_call(["git", "add", p])
                   subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
               elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], text=True))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], text=True))
+                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
+                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
                   merged = {**s2, **s3}
                   pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                   subprocess.check_call(["git", "add", p])
               elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], text=True).splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], text=True).splitlines()
+                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
+                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
                   seen = set(s2_lines)
                   out = list(s2_lines)
                   for line in s3_lines:
@@ -374,7 +377,7 @@ jobs:
           git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
           cat <<'PY' > "$RUNNER_TEMP/resolve.py"
           import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], text=True).splitlines() if p]
+          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
           print("Conflicted files:", conflicts)
           unexpected = []
           for p in conflicts:
@@ -383,14 +386,14 @@ jobs:
                   subprocess.check_call(["git", "add", p])
                   subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
               elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], text=True))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], text=True))
+                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
+                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
                   merged = {**s2, **s3}
                   pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                   subprocess.check_call(["git", "add", p])
               elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], text=True).splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], text=True).splitlines()
+                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
+                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
                   seen = set(s2_lines)
                   out = list(s2_lines)
                   for line in s3_lines:
