@@ -1,0 +1,125 @@
+name: Voxt Windows CI (Fork Verify)
+
+on:
+  push:
+    branches: ["win-ci-verify"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: Voxt
+    shell: bash
+
+jobs:
+  go:
+    name: Windows CI (${{ matrix.shard }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [rest, 0, 1, 2, 3]
+    steps:
+      - name: Configure Git LF line endings
+        working-directory: ${{ github.workspace }}
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: Voxt/go.mod
+          cache-dependency-path: Voxt/go.sum
+
+      - name: SQLite library for the MyGo plugin
+        id: sqlite
+        run: |
+          dir="$(cygpath -u "$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)")/plugins/sqlite"
+          read -r url sum < <(jq -r '.libraries[0].files["windows-amd64"] | "\(.url) \(.sha256)"' "$dir/mygo-plugin.json" | tr -d '\r')
+          echo "sha=$sum" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/voxtnew-ci/sqlite
+          key: mygo-sqlite-windows-${{ steps.sqlite.outputs.sha }}
+
+      - name: Fetch and verify the SQLite library
+        run: |
+          mkdir -p "$HOME/.cache/voxtnew-ci/sqlite"
+          lib="$HOME/.cache/voxtnew-ci/sqlite/mygo-sqlite3.dll"
+          if [ ! -f "$lib" ]; then
+            curl -fsSL --retry 3 -o "$lib" "${{ steps.sqlite.outputs.url }}"
+          else
+            echo "cached: $lib"
+          fi
+          echo "${{ steps.sqlite.outputs.sha }}  $lib" | sha256sum -c -
+          echo "MYGO_SQLITE_LIBRARY=$(cygpath -w "$lib")" >> "$GITHUB_ENV"
+
+      - name: Fast checks
+        if: matrix.shard == 'rest'
+        run: bash scripts/check.sh
+
+      - name: Vendored MyGo and ActNowKit checks
+        if: matrix.shard == 'rest'
+        run: |
+          bash scripts/vendor-mygo.sh --check
+          bash scripts/vendor-actnowkit.sh --check
+
+      - name: Go tests (non-app packages)
+        if: matrix.shard == 'rest'
+        run: |
+          mapfile -t pkgs < <(go list ./... | tr -d '\r' | grep -vx "$(go list ./app | tr -d '\r')")
+          CGO_ENABLED=0 go test -timeout=15m -count=1 "${pkgs[@]}"
+
+      - name: Vet and test the update-check build
+        if: matrix.shard == 'rest'
+        run: |
+          go vet -tags updatecheck ./app
+          CGO_ENABLED=0 go test -tags updatecheck -count=1 -run '^TestUpdateCheck' ./app
+
+      - name: Build and vet the fixture demo
+        if: matrix.shard == 'rest'
+        run: |
+          CGO_ENABLED=0 go build -tags meetingdemo -o /dev/null ./app
+          CGO_ENABLED=0 go vet -tags meetingdemo ./app
+
+      - name: Build Windows NSIS installer
+        if: matrix.shard == 'rest'
+        run: bash scripts/build-windows.sh
+
+      - name: Verify silent NSIS install/uninstall
+        if: matrix.shard == 'rest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $config = Get-Content mygo.json -Raw | ConvertFrom-Json
+          $version = $config.version
+          $source = Resolve-Path "build/windows-amd64/Voxt Setup $version amd64.exe"
+          $installDirectory = Join-Path $env:RUNNER_TEMP 'voxt-install-smoke'
+          $install = Start-Process -FilePath $source.Path -ArgumentList "/S /D=$installDirectory" -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            throw "NSIS install failed with exit code $($install.ExitCode)."
+          }
+          foreach ($file in 'Voxt.exe', 'voxtnew-helper.exe', 'Uninstall.exe') {
+            Get-Item -LiteralPath (Join-Path $installDirectory $file) -ErrorAction Stop | Out-Null
+          }
+
+          $uninstallerPath = Join-Path $installDirectory 'Uninstall.exe'
+          $uninstall = Start-Process -FilePath $uninstallerPath -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $installDirectory 'Voxt.exe'))) {
+            throw "NSIS uninstall failed with exit code $($uninstall.ExitCode)."
+          }
+
+      - name: Go tests of the app's package, one shard
+        if: matrix.shard != 'rest'
+        run: |
+          run="$(CGO_ENABLED=0 go test -list . ./app | tr -d '\r' | bash scripts/test-shard.sh ${{ matrix.shard }} 4)"
+          CGO_ENABLED=0 go test -timeout=15m -count=1 -run "$run" ./app
