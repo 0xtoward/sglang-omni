@@ -45,6 +45,10 @@ The pre-commit hook runs `scripts/check_if_else.py` and only reports violations.
 python scripts/check_if_else.py --fix
 ```
 
+Do not use Markdown or reStructuredText backticks in Python comments, docstrings, or standalone string literals anywhere in first-party Python files (excluding `sglang_omni/vendor/` and `Voxt/third_party/`). Write identifiers in plain text. There is no `# noqa` exemption.
+
+The pre-commit hook runs `scripts/check_no_backticks.py` and only reports violations. Read `AGENTS.md` and `.claude/skills/code-review/coding-style.md` before fixing style violations.
+
 ## Write documentation
 
 See the [documentation README](https://github.com/sgl-project/sglang-omni/blob/main/docs/README.md) for writing conventions, local previews, and documentation checks.
