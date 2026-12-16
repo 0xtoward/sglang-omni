@@ -1,4 +1,4 @@
-name: Test fcranzhou PRs on Windows
+name: Test PR 5303 on Windows
 
 on:
   push:
@@ -11,69 +11,24 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
-  pr-5303-on-3861:
-    name: PR 5303 + PR 3861 (SQLite backup + restore on Windows)
+  pr-5303:
+    name: PR 5303 Rebased on Windows
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Checkout PR 3861 and merge PR 5303
+      - name: Checkout PR 5303
         run: |
           set -euo pipefail
           git config --global core.autocrlf false
-          git config --global user.name "CI"
-          git config --global user.email "ci@example.com"
           git init .
-          git remote add upstream https://github.com/sgl-project/sglang-omni.git
-          git remote add origin https://github.com/0xtoward/sglang-omni.git
-          git fetch --depth 200 upstream +refs/heads/main:refs/remotes/upstream/main +refs/pull/5303/head:refs/remotes/upstream/pr-5303
-          git fetch --depth 200 origin +refs/heads/feature/voxt-windows:refs/remotes/origin/feature/voxt-windows
-          git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
-          cat <<'PY' > "$RUNNER_TEMP/resolve.py"
-          import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
-          print("Conflicted files:", conflicts)
-          unexpected = []
-          for p in conflicts:
-              if p == "Voxt/internal/datadir/library.go":
-                  subprocess.check_call(["git", "checkout", "--theirs", p])
-                  subprocess.check_call(["git", "add", p])
-                  subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
-              elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
-                  merged = {**s2, **s3}
-                  pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
-                  seen = set(s2_lines)
-                  out = list(s2_lines)
-                  for line in s3_lines:
-                      if line.strip() and line not in seen:
-                          out.append(line)
-                          seen.add(line)
-                  pathlib.Path(p).write_text("\n".join(out) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              else:
-                  unexpected.append(p)
-          if unexpected:
-              print("::error::Unexpected conflicts: " + ", ".join(unexpected), file=sys.stderr)
-              sys.exit(1)
-          PY
-          if ! git merge --no-commit --no-ff refs/remotes/upstream/pr-5303; then
-            python "$RUNNER_TEMP/resolve.py"
-          fi
-          if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
-            git commit --no-edit
-          fi
+          git fetch --depth 1 https://github.com/sgl-project/sglang-omni.git refs/pull/5303/head
+          git checkout -f FETCH_HEAD
+          got="$(git rev-parse HEAD)"
+          echo "Checked out PR 5303 HEAD: $got"
+          test "$got" = "49645958658677d6c54b02ca9d92a9e1398a6d4c"
 
       - uses: actions/setup-go@v5
         with:
@@ -92,361 +47,18 @@ jobs:
           echo "$sum  $lib" | sha256sum -c -
           echo "MYGO_SQLITE_LIBRARY=$(cygpath -w "$lib")" >> "$GITHUB_ENV"
 
-      - name: Run PR 5303 + PR 3861 Windows tests
-        working-directory: Voxt
-        run: |
-          failed=0
-          for pkg in ./internal/store/sqlitestore ./internal/datadir; do
-            echo "=== Testing $pkg ==="
-            if CGO_ENABLED=0 go test -v -count=1 -timeout=5m "$pkg"; then
-              echo "RESULT PASS $pkg"
-            else
-              echo "RESULT FAIL $pkg"
-              failed=1
-            fi
-          done
-          exit "$failed"
-
-  pr-5308-on-3861:
-    name: PR 5308 + PR 3861 (Storage UI + Windows GUI build)
-    runs-on: windows-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Checkout PR 3861 and merge PR 5308
-        run: |
-          set -euo pipefail
-          git config --global core.autocrlf false
-          git config --global user.name "CI"
-          git config --global user.email "ci@example.com"
-          git init .
-          git remote add upstream https://github.com/sgl-project/sglang-omni.git
-          git remote add origin https://github.com/0xtoward/sglang-omni.git
-          git fetch --depth 200 upstream +refs/heads/main:refs/remotes/upstream/main +refs/pull/5308/head:refs/remotes/upstream/pr-5308
-          git fetch --depth 200 origin +refs/heads/feature/voxt-windows:refs/remotes/origin/feature/voxt-windows
-          git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
-          cat <<'PY' > "$RUNNER_TEMP/resolve.py"
-          import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
-          print("Conflicted files:", conflicts)
-          unexpected = []
-          for p in conflicts:
-              if p == "Voxt/internal/datadir/library.go":
-                  subprocess.check_call(["git", "checkout", "--theirs", p])
-                  subprocess.check_call(["git", "add", p])
-                  subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
-              elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
-                  merged = {**s2, **s3}
-                  pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
-                  seen = set(s2_lines)
-                  out = list(s2_lines)
-                  for line in s3_lines:
-                      if line.strip() and line not in seen:
-                          out.append(line)
-                          seen.add(line)
-                  pathlib.Path(p).write_text("\n".join(out) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              else:
-                  unexpected.append(p)
-          if unexpected:
-              print("::error::Unexpected conflicts: " + ", ".join(unexpected), file=sys.stderr)
-              sys.exit(1)
-          PY
-          if ! git merge --no-commit --no-ff refs/remotes/upstream/pr-5308; then
-            python "$RUNNER_TEMP/resolve.py"
-          fi
-          if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
-            git commit --no-edit
-          fi
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: Voxt/go.mod
-          cache: false
-
-      - name: Fetch and verify MyGo SQLite DLL
-        working-directory: Voxt
-        run: |
-          set -euo pipefail
-          dir="$(cygpath -u "$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)")/plugins/sqlite"
-          read -r dll_name url sum < <(jq -r '.libraries[0].files["windows-amd64"] | "\(.name) \(.url) \(.sha256)"' "$dir/mygo-plugin.json" | tr -d '\r')
-          mkdir -p "$RUNNER_TEMP/bin"
-          lib="$RUNNER_TEMP/bin/$dll_name"
-          curl -fsSL --retry 3 -o "$lib" "$url"
-          echo "$sum  $lib" | sha256sum -c -
-          echo "MYGO_SQLITE_LIBRARY=$(cygpath -w "$lib")" >> "$GITHUB_ENV"
-
-      - name: Run PR 5308 + PR 3861 Windows tests and build GUI
-        working-directory: Voxt
-        run: |
-          failed=0
-          echo "=== Testing ./internal/i18n ==="
-          if CGO_ENABLED=0 go test -v -count=1 -timeout=5m ./internal/i18n; then
-            echo "RESULT PASS ./internal/i18n"
-          else
-            echo "RESULT FAIL ./internal/i18n"
-            failed=1
-          fi
-          echo "=== Testing ./app Storage+SettingsTransfer ==="
-          if CGO_ENABLED=0 go test -v -count=1 -timeout=5m ./app -run 'Test(Storage|SettingsTransfer)'; then
-            echo "RESULT PASS ./app Storage+SettingsTransfer"
-          else
-            echo "RESULT FAIL ./app Storage+SettingsTransfer"
-            failed=1
-          fi
-          echo "=== Building ./app voxt-5308.exe ==="
-          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-5308.exe" ./app; then
-            echo "RESULT PASS build ./app voxt-5308.exe"
-          else
-            echo "RESULT FAIL build ./app voxt-5308.exe"
-            failed=1
-          fi
-          exit "$failed"
-
-  pr-5305-on-3861:
-    name: PR 5305 + PR 3861 (Transfer + sync + CLI + app + Python verify on Windows)
-    runs-on: windows-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Checkout PR 3861 and merge PR 5305
-        run: |
-          set -euo pipefail
-          git config --global core.autocrlf false
-          git config --global user.name "CI"
-          git config --global user.email "ci@example.com"
-          git init .
-          git remote add upstream https://github.com/sgl-project/sglang-omni.git
-          git remote add origin https://github.com/0xtoward/sglang-omni.git
-          git fetch --depth 200 upstream +refs/heads/main:refs/remotes/upstream/main +refs/pull/5305/head:refs/remotes/upstream/pr-5305
-          git fetch --depth 200 origin +refs/heads/feature/voxt-windows:refs/remotes/origin/feature/voxt-windows
-          git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
-          cat <<'PY' > "$RUNNER_TEMP/resolve.py"
-          import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
-          print("Conflicted files:", conflicts)
-          unexpected = []
-          for p in conflicts:
-              if p == "Voxt/internal/datadir/library.go":
-                  subprocess.check_call(["git", "checkout", "--theirs", p])
-                  subprocess.check_call(["git", "add", p])
-                  subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
-              elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
-                  merged = {**s2, **s3}
-                  pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
-                  seen = set(s2_lines)
-                  out = list(s2_lines)
-                  for line in s3_lines:
-                      if line.strip() and line not in seen:
-                          out.append(line)
-                          seen.add(line)
-                  pathlib.Path(p).write_text("\n".join(out) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              else:
-                  unexpected.append(p)
-          if unexpected:
-              print("::error::Unexpected conflicts: " + ", ".join(unexpected), file=sys.stderr)
-              sys.exit(1)
-          PY
-          if ! git merge --no-commit --no-ff refs/remotes/upstream/pr-5305; then
-            python "$RUNNER_TEMP/resolve.py"
-          fi
-          if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
-            git commit --no-edit
-          fi
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: Voxt/go.mod
-          cache: false
-
-      - name: Fetch and verify MyGo SQLite DLL
-        working-directory: Voxt
-        run: |
-          set -euo pipefail
-          dir="$(cygpath -u "$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)")/plugins/sqlite"
-          read -r dll_name url sum < <(jq -r '.libraries[0].files["windows-amd64"] | "\(.name) \(.url) \(.sha256)"' "$dir/mygo-plugin.json" | tr -d '\r')
-          mkdir -p "$RUNNER_TEMP/bin"
-          lib="$RUNNER_TEMP/bin/$dll_name"
-          curl -fsSL --retry 3 -o "$lib" "$url"
-          echo "$sum  $lib" | sha256sum -c -
-          echo "MYGO_SQLITE_LIBRARY=$(cygpath -w "$lib")" >> "$GITHUB_ENV"
-
-      - name: Run PR 5305 + PR 3861 Windows tests, CLI builds, and Python verification
-        working-directory: Voxt
-        run: |
-          failed=0
-          for pkg in ./internal/store/sqlitestore ./internal/datadir ./internal/transfer ./internal/models ./internal/secrets ./internal/settings ./internal/snippet ./internal/i18n ./cmd/voxt-sync; do
-            echo "=== Testing $pkg ==="
-            if CGO_ENABLED=0 go test -v -count=1 -timeout=5m "$pkg"; then
-              echo "RESULT PASS $pkg"
-            else
-              echo "RESULT FAIL $pkg"
-              failed=1
-            fi
-          done
-          echo "=== Testing ./app targeted ==="
-          if CGO_ENABLED=0 go test -v -count=1 -timeout=5m ./app -run 'Test(Storage|SettingsTransfer|SettingsApply|SettingsCLI)'; then
-            echo "RESULT PASS ./app targeted"
-          else
-            echo "RESULT FAIL ./app targeted"
-            failed=1
-          fi
-          echo "=== Building ./cmd/voxt-sync ==="
-          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-sync.exe" ./cmd/voxt-sync; then
-            echo "RESULT PASS build ./cmd/voxt-sync"
-          else
-            echo "RESULT FAIL build ./cmd/voxt-sync"
-            failed=1
-          fi
-          echo "=== Building ./app voxt-5305.exe ==="
-          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-5305.exe" ./app; then
-            echo "RESULT PASS build ./app voxt-5305.exe"
-          else
-            echo "RESULT FAIL build ./app voxt-5305.exe"
-            failed=1
-          fi
-          if [ -f "$RUNNER_TEMP/bin/voxt-sync.exe" ]; then
-            echo "=== Running voxt-sync.exe selftest ==="
-            if "$RUNNER_TEMP/bin/voxt-sync.exe" selftest; then
-              echo "RESULT PASS voxt-sync.exe selftest"
-            else
-              echo "RESULT FAIL voxt-sync.exe selftest"
-              failed=1
-            fi
-            cli="$(cygpath -w "$RUNNER_TEMP/bin/voxt-sync.exe")"
-            for script in scripts/verify-settings.py scripts/verify-watch.py scripts/verify-replicas.py; do
-              echo "=== Running $script ==="
-              if python "$script" --cli "$cli"; then
-                echo "RESULT PASS $script"
-              else
-                echo "RESULT FAIL $script"
-                failed=1
-              fi
-            done
-          fi
-          exit "$failed"
-
-  full-stack-on-3861:
-    name: Full Stack PR 3861 + 5303 + 5308 + 5305 (E2E Windows)
-    runs-on: windows-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Checkout PR 3861 and merge 5303 -> 5308 -> 5305
-        run: |
-          set -euo pipefail
-          git config --global core.autocrlf false
-          git config --global user.name "CI"
-          git config --global user.email "ci@example.com"
-          git init .
-          git remote add upstream https://github.com/sgl-project/sglang-omni.git
-          git remote add origin https://github.com/0xtoward/sglang-omni.git
-          git fetch --depth 200 upstream +refs/heads/main:refs/remotes/upstream/main +refs/pull/5303/head:refs/remotes/upstream/pr-5303 +refs/pull/5305/head:refs/remotes/upstream/pr-5305 +refs/pull/5308/head:refs/remotes/upstream/pr-5308
-          git fetch --depth 200 origin +refs/heads/feature/voxt-windows:refs/remotes/origin/feature/voxt-windows
-          git checkout -B test-merge refs/remotes/origin/feature/voxt-windows
-          cat <<'PY' > "$RUNNER_TEMP/resolve.py"
-          import json, pathlib, subprocess, sys
-          conflicts = [p for p in subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], encoding="utf-8").splitlines() if p]
-          print("Conflicted files:", conflicts)
-          unexpected = []
-          for p in conflicts:
-              if p == "Voxt/internal/datadir/library.go":
-                  subprocess.check_call(["git", "checkout", "--theirs", p])
-                  subprocess.check_call(["git", "add", p])
-                  subprocess.check_call(["git", "rm", "-f", "--ignore-unmatch", "Voxt/internal/datadir/library_backup_darwin.go", "Voxt/internal/datadir/library_backup_other.go"])
-              elif p.startswith("Voxt/internal/i18n/locales/zh-Hans/") and p.endswith(".json"):
-                  s2 = json.loads(subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8"))
-                  s3 = json.loads(subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8"))
-                  merged = {**s2, **s3}
-                  pathlib.Path(p).write_text(json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              elif p in ("Voxt/testdata/reports.tsv", "Voxt/testdata/behaviours.tsv"):
-                  s2_lines = subprocess.check_output(["git", "show", f":2:{p}"], encoding="utf-8").splitlines()
-                  s3_lines = subprocess.check_output(["git", "show", f":3:{p}"], encoding="utf-8").splitlines()
-                  seen = set(s2_lines)
-                  out = list(s2_lines)
-                  for line in s3_lines:
-                      if line.strip() and line not in seen:
-                          out.append(line)
-                          seen.add(line)
-                  pathlib.Path(p).write_text("\n".join(out) + "\n", encoding="utf-8")
-                  subprocess.check_call(["git", "add", p])
-              else:
-                  unexpected.append(p)
-          if unexpected:
-              print("::error::Unexpected conflicts: " + ", ".join(unexpected), file=sys.stderr)
-              sys.exit(1)
-          PY
-          for pr in 5303 5308 5305; do
-            echo "=== Merging refs/remotes/upstream/pr-$pr ==="
-            if ! git merge --no-commit --no-ff "refs/remotes/upstream/pr-$pr"; then
-              python "$RUNNER_TEMP/resolve.py"
-            fi
-            if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
-              git commit --no-edit
-            fi
-          done
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: Voxt/go.mod
-          cache: false
-
-      - name: Fetch and verify MyGo SQLite DLL
-        working-directory: Voxt
-        run: |
-          set -euo pipefail
-          dir="$(cygpath -u "$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)")/plugins/sqlite"
-          read -r dll_name url sum < <(jq -r '.libraries[0].files["windows-amd64"] | "\(.name) \(.url) \(.sha256)"' "$dir/mygo-plugin.json" | tr -d '\r')
-          mkdir -p "$RUNNER_TEMP/bin"
-          lib="$RUNNER_TEMP/bin/$dll_name"
-          curl -fsSL --retry 3 -o "$lib" "$url"
-          echo "$sum  $lib" | sha256sum -c -
-          echo "MYGO_SQLITE_LIBRARY=$(cygpath -w "$lib")" >> "$GITHUB_ENV"
-
-      - name: Run Full Stack vet, tests, builds, and Python verification
+      - name: Run PR 5303 vet, tests, and Windows app build
         working-directory: Voxt
         run: |
           failed=0
           echo "=== Running go vet ==="
-          if CGO_ENABLED=0 go vet ./internal/store/sqlitestore ./internal/datadir ./internal/transfer ./internal/secrets ./internal/settings ./internal/snippet ./internal/i18n ./cmd/voxt-sync ./app; then
+          if CGO_ENABLED=0 go vet ./internal/store/sqlitestore ./internal/datadir ./internal/archtest ./app; then
             echo "RESULT PASS go vet"
           else
             echo "RESULT FAIL go vet"
             failed=1
           fi
-          for pkg in ./internal/store/sqlitestore ./internal/datadir ./internal/transfer ./internal/secrets ./internal/settings ./internal/snippet ./internal/i18n ./cmd/voxt-sync; do
+          for pkg in ./internal/store/sqlitestore ./internal/datadir ./internal/archtest; do
             echo "=== Testing $pkg ==="
             if CGO_ENABLED=0 go test -v -count=1 -timeout=5m "$pkg"; then
               echo "RESULT PASS $pkg"
@@ -455,100 +67,11 @@ jobs:
               failed=1
             fi
           done
-          echo "=== Testing ./app targeted ==="
-          if CGO_ENABLED=0 go test -v -count=1 -timeout=5m ./app -run 'Test(Storage|SettingsTransfer|SettingsApply|SettingsCLI)'; then
-            echo "RESULT PASS ./app targeted"
+          echo "=== Building ./app voxt-5303.exe ==="
+          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-5303.exe" ./app; then
+            echo "RESULT PASS build ./app voxt-5303.exe"
           else
-            echo "RESULT FAIL ./app targeted"
-            failed=1
-          fi
-          echo "=== Building ./cmd/voxt-sync ==="
-          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-sync.exe" ./cmd/voxt-sync; then
-            echo "RESULT PASS build ./cmd/voxt-sync"
-          else
-            echo "RESULT FAIL build ./cmd/voxt-sync"
-            failed=1
-          fi
-          echo "=== Building ./app voxt-stack.exe ==="
-          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-stack.exe" ./app; then
-            echo "RESULT PASS build ./app voxt-stack.exe"
-          else
-            echo "RESULT FAIL build ./app voxt-stack.exe"
-            failed=1
-          fi
-          if [ -f "$RUNNER_TEMP/bin/voxt-sync.exe" ]; then
-            echo "=== Running voxt-sync.exe selftest ==="
-            if "$RUNNER_TEMP/bin/voxt-sync.exe" selftest; then
-              echo "RESULT PASS voxt-sync.exe selftest"
-            else
-              echo "RESULT FAIL voxt-sync.exe selftest"
-              failed=1
-            fi
-            cli="$(cygpath -w "$RUNNER_TEMP/bin/voxt-sync.exe")"
-            for script in scripts/verify-settings.py scripts/verify-watch.py scripts/verify-replicas.py; do
-              echo "=== Running $script ==="
-              if python "$script" --cli "$cli"; then
-                echo "RESULT PASS $script"
-              else
-                echo "RESULT FAIL $script"
-                failed=1
-              fi
-            done
-          fi
-          exit "$failed"
-
-  pr-5299-draft:
-    name: PR 5299 Draft (Prototype Windows comparison)
-    runs-on: windows-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Checkout PR 5299 Draft
-        run: |
-          set -euo pipefail
-          git config --global core.autocrlf false
-          git init .
-          git fetch --depth 1 https://github.com/sgl-project/sglang-omni.git refs/pull/5299/head
-          git checkout -f FETCH_HEAD
-          git rev-parse HEAD
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: Voxt/go.mod
-          cache: false
-
-      - name: Fetch and verify MyGo SQLite DLL
-        working-directory: Voxt
-        run: |
-          set -euo pipefail
-          dir="$(cygpath -u "$(go list -m -f '{{.Dir}}' github.com/egoist/mygo)")/plugins/sqlite"
-          read -r dll_name url sum < <(jq -r '.libraries[0].files["windows-amd64"] | "\(.name) \(.url) \(.sha256)"' "$dir/mygo-plugin.json" | tr -d '\r')
-          mkdir -p "$RUNNER_TEMP/bin"
-          lib="$RUNNER_TEMP/bin/$dll_name"
-          curl -fsSL --retry 3 -o "$lib" "$url"
-          echo "$sum  $lib" | sha256sum -c -
-          echo "MYGO_SQLITE_LIBRARY=$(cygpath -w "$lib")" >> "$GITHUB_ENV"
-
-      - name: Run PR 5299 Draft Windows tests and build CLI
-        working-directory: Voxt
-        run: |
-          failed=0
-          for pkg in ./internal/transfer ./cmd/voxt-sync; do
-            echo "=== Testing $pkg ==="
-            if CGO_ENABLED=0 go test -v -count=1 -timeout=5m "$pkg"; then
-              echo "RESULT PASS $pkg"
-            else
-              echo "RESULT FAIL $pkg"
-              failed=1
-            fi
-          done
-          echo "=== Building ./cmd/voxt-sync ==="
-          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-sync-5299.exe" ./cmd/voxt-sync; then
-            echo "RESULT PASS build ./cmd/voxt-sync"
-          else
-            echo "RESULT FAIL build ./cmd/voxt-sync"
+            echo "RESULT FAIL build ./app voxt-5303.exe"
             failed=1
           fi
           exit "$failed"
