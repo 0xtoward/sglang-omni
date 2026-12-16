@@ -2,13 +2,13 @@
 """Scores one replay-driver run (one cell).
 
 Error rate: corpus-level sum(S+D+I) / sum(N_ref) per manifest language, over the
-text in the field at the deadline (`final_text`). Tokens are CJK characters one by
+text in the field at the deadline (final_text). Tokens are CJK characters one by
 one and Latin words, after Traditional characters become
-simplified (`hanzi.py`, ICU's Hant-Hans on macOS; the script alone is no error) and the normalization of
-Voxt's eval (`internal/eval/score.go` at voxt-v2.0.1), ported here:
+simplified (hanzi.py, ICU's Hant-Hans on macOS; the script alone is no error) and the normalization of
+Voxt's eval (internal/eval/score.go at voxt-v2.0.1), ported here:
 full-width to half-width, lower case, Chinese numerals and English number words to
 digits, punctuation dropped by tokenization, and fillers dropped from both sides
-(`--keep-fillers` keeps them, a strict variant). `[UNK]` is removed from
+(--keep-fillers keeps them, a strict variant). [UNK] is removed from
 references. Manifest rows with an empty reference are silence/noise controls:
 they count towards the false-output rate, not the error rate.
 
