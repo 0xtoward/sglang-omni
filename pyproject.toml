@@ -198,9 +198,49 @@ select = [
     "RUF008",   # Mutable dataclass defaults
     "SIM115",   # Context managers for files (not sockets/CUDA streams)
 ]
+extend-select = [
+    "B015",     # Pointless comparison
+    "E402",     # Module-level imports at top of file
+    "F405",     # Undefined name possibly from star import
+    "G001",     # No .format() in logging calls
+    "G002",     # No explicit % formatting in logging calls
+    "LOG001",   # Use logging.getLogger(), not logging.Logger()
+    "LOG002",   # Do not pass __file__ to logging.getLogger()
+    "LOG015",   # Do not call root logger directly
+    "TID251",   # Banned third-party logging libraries (use stdlib logging)
+    "UP032",    # Use f-strings instead of .format()
+]
 
 [tool.ruff.lint.per-file-ignores]
-"!sglang_omni/**" = ["ANN401"]
+"!sglang_omni/**" = [
+    "ANN401",
+    "B015",
+    "E402",
+    "F405",
+    "G001",
+    "G002",
+    "LOG001",
+    "LOG002",
+    "LOG015",
+    "TID251",
+    "UP032",
+]
+"sglang_omni/vendor/**" = [
+    "B015",
+    "E402",
+    "F405",
+    "G001",
+    "G002",
+    "LOG001",
+    "LOG002",
+    "LOG015",
+    "TID251",
+    "UP032",
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"loguru".msg = "Use stdlib logging. Read AGENTS.md before fixing."
+"structlog".msg = "Use stdlib logging. Read AGENTS.md before fixing."
 
 [tool.setuptools.packages.find]
 where = ["."]
