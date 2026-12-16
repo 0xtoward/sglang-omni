@@ -177,7 +177,8 @@ def format_violation(violation: Violation) -> str:
     rel = repo_relative(violation.path)
     return (
         f"{rel}:{violation.lineno}:{violation.col}: "
-        "if without else. At least use `else: pass` to fix this lint"
+        "if without else. Prefer a real else branch, or at least else: pass. "
+        "Read AGENTS.md before fixing."
     )
 
 
@@ -190,8 +191,8 @@ def report_violations(violations: list[Violation]) -> int:
         print(format_violation(violation), file=sys.stderr)
     print(
         f"{len(violations)} if statement(s) without else in sglang_omni/. "
-        "At least use `else: pass` to fix this lint, "
-        "or run `python scripts/check_if_else.py --fix`.",
+        "Prefer a real else branch, or run python scripts/check_if_else.py --fix. "
+        "Read AGENTS.md before fixing.",
         file=sys.stderr,
     )
     return 1
