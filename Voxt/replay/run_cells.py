@@ -43,8 +43,8 @@ Blocks: "en" holds the English segments, "zh" the Chinese and mixed ones; Voxt's
 main language follows the block.
 
 Before the first cell, the settings of every 2x and 1x system are copied into
-RUN_DIR/settings-backup (the settings document of Voxt 2.x's database, `defaults
-export` for 1.x); after the last cell, or when the run stops on an error or
+RUN_DIR/settings-backup (the settings document of Voxt 2.x's database, defaults
+export for 1.x); after the last cell, or when the run stops on an error or
 Ctrl-C, they are put back and the copies deleted. Voxt's history is left alone. A copy left by a killed run is kept, and the
 next start restores it.
 

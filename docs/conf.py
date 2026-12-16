@@ -48,7 +48,7 @@ myst_enable_extensions = [
 
 myst_heading_anchors = 5
 
-# Render bare ```mermaid fences via sphinxcontrib.mermaid (otherwise MyST emits
+# Render bare mermaid fences via sphinxcontrib.mermaid (otherwise MyST emits
 # them as literal code blocks). Keeps the fences native on GitHub too.
 myst_fence_as_directive = ["mermaid"]
 

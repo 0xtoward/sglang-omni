@@ -147,7 +147,7 @@ def update_session(socket, session: dict) -> dict:
 
 
 def run_turn(socket, frames: int = 3) -> tuple[str, bytes]:
-    """Feed `frames` silent frames and end the turn; return transcript and PCM16."""
+    """Feed frames silent frames and end the turn; return transcript and PCM16."""
     socket.send(append_event(b"\x00\x00" * FRAME_SAMPLES * frames))
     socket.send(json.dumps({"type": "sglang.input_audio.end"}))
     events = events_until(socket, {"response.done"}, limit=512)

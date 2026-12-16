@@ -3,9 +3,9 @@
 
 The backend's two-trace mode wants two recordings of the same work:
 
-* ``mapping`` -- CUDA graph off, ``with_stack=1``. Only here do kernels carry
+* mapping -- CUDA graph off, with_stack=1. Only here do kernels carry
   python stacks, so only here can a kernel be named a line of omni source.
-* ``formal`` -- the real serving config (graph on, stacks off). Only here are
+* formal -- the real serving config (graph on, stacks off). Only here are
   the timings the ones a user would see.
 
 A workload supplies two callables that run the same computation under those two
@@ -32,7 +32,7 @@ _WITH_STACK_ENV = "SGLANG_TORCH_PROFILER_WITH_STACK"
 
 def _torch_profiler() -> type[TorchProfiler]:
     """Imported where used: the gate is stdlib-only and must stay importable on a
-    box without the serving runtime that ``TorchProfiler`` pulls in."""
+    box without the serving runtime that TorchProfiler pulls in."""
     from sglang_omni.profiler.torch_profiler import TorchProfiler
 
     return TorchProfiler
@@ -40,12 +40,12 @@ def _torch_profiler() -> type[TorchProfiler]:
 
 # Substrings that mean the trace caught one-time work rather than steady state.
 # Matched against every event name, so each must be unable to appear as ordinary
-# steady-state activity: ``is_torchdynamo_compiling`` is a predicate every HF
-# forward calls, and bare ``torch/_inductor/`` matches the entry point of
+# steady-state activity: is_torchdynamo_compiling is a predicate every HF
+# forward calls, and bare torch/_inductor/ matches the entry point of
 # already-compiled code, so the path markers name compile-side subpaths only.
 # Path markers are python frames and a formal trace has none; there the gate
 # rests on Dynamo's timed regions (named per torch version, always suffixed
-# ``(dynamo_timed)``) and on module loads.
+# (dynamo_timed)) and on module loads.
 _COMPILE_MARKERS = (
     "(dynamo_timed)",
     "entire_frame_compile",  # torch 2.13
@@ -76,7 +76,7 @@ _CAPTURE_MARKERS = (
 def await_compression(gz_path: Path, *, timeout_s: float = 300.0) -> None:
     """TorchProfiler gzips in a background subprocess; the analyzer needs the .gz.
 
-    ``gzip -f`` creates the archive before it finishes writing and unlinks the
+    gzip -f creates the archive before it finishes writing and unlinks the
     source only on success, so the vanished source -- not the archive's
     existence -- is what says the file is complete.
     """
@@ -92,7 +92,7 @@ def await_compression(gz_path: Path, *, timeout_s: float = 300.0) -> None:
 def steady_state_violations(
     trace_gz: Path, *, allow_capture: bool = False, samples: int = 3
 ) -> dict[str, list[str]]:
-    """Map each matched marker to up to ``samples`` of the events that matched it.
+    """Map each matched marker to up to samples of the events that matched it.
 
     Each sample carries the event's category and timestamp: the category says
     whether the match is a python stack frame or a runtime call, and the
@@ -100,7 +100,7 @@ def steady_state_violations(
     recurs through it.
 
     Every marker that matched is reported, including the ambiguous ones;
-    ``assert_steady_state`` is where they are weighed.
+    assert_steady_state is where they are weighed.
     """
     markers = _COMPILE_MARKERS + _FIRST_CALL_MARKERS
     if not allow_capture:
@@ -138,8 +138,8 @@ def assert_steady_state(
     which is the single most common way a profiling run reaches a wrong
     conclusion. Warm up until these are gone rather than subtracting them later.
 
-    ``with_stack`` states that this trace carries python stacks, which demotes
-    ``_FIRST_CALL_MARKERS`` to a printed note. It defaults to the strict reading,
+    with_stack states that this trace carries python stacks, which demotes
+    _FIRST_CALL_MARKERS to a printed note. It defaults to the strict reading,
     so a trace gated by hand off the server path has to opt in.
     """
     hits = steady_state_violations(trace_gz, allow_capture=allow_capture)
@@ -181,9 +181,9 @@ def capture(
     with_stack: bool,
     allow_capture: bool = False,
 ) -> Path:
-    """Warm up, record ``iters`` calls of ``body``, gate the trace, return its dir.
+    """Warm up, record iters calls of body, gate the trace, return its dir.
 
-    ``output_dir`` is coerced, so an argparse string works without ``type=Path``.
+    output_dir is coerced, so an argparse string works without type=Path.
     """
     for _ in range(warmup):
         body()
@@ -230,7 +230,7 @@ def capture_pair(
     iters: int = 10,
     warmup: int = 5,
 ) -> tuple[Path, Path]:
-    """Capture mapping then formal into ``<output_dir>/{mapping,formal}``."""
+    """Capture mapping then formal into <output_dir>/{mapping,formal}."""
     mapping_dir = capture(
         output_dir=output_dir,
         tag="mapping",

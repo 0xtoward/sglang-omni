@@ -13,7 +13,7 @@ the sample is fixed by the benchmark alone.
 fetch: downloads benchmark.jsonl, the checksums and the sampled clips from the
 Hugging Face dataset at the pinned revision (no account needed), checks every
 clip against the dataset's sha256sums.txt, and writes the replay-driver manifest:
-id (the clip's file name), wav, lang, reference (the spoken transcript, `oral`),
+id (the clip's file name), wav, lang, reference (the spoken transcript, oral),
 source_record_id and scene. The dataset carries no license; it is used for
 evaluation only and not redistributed, so the clips stay on the measuring Mac.
 """
