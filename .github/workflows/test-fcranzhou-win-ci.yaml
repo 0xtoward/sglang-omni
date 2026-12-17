@@ -28,7 +28,7 @@ jobs:
           git checkout -f FETCH_HEAD
           got="$(git rev-parse HEAD)"
           echo "Checked out PR 5305 HEAD: $got"
-          test "$got" = "f2c6c833ad85b1afb1adadb16f576841a72af3e5"
+          test "$got" = "305bbd6a67f64abc37fa630dac9f9ab9f2b35378"
 
       - uses: actions/setup-go@v5
         with:
@@ -72,7 +72,7 @@ jobs:
             fi
           done
           echo "=== Testing ./app Storage & Transfer ==="
-          if CGO_ENABLED=0 go test -v -count=1 -timeout=10m -run 'Test(Storage|SettingsTransfer|SettingsApply|SettingsCLI)' ./app; then
+          if CGO_ENABLED=0 go test -v -count=1 -timeout=10m -run 'Test(Storage|SettingsTransfer|SettingsApply|SettingsCLI|TimeMachineSwitch)' ./app; then
             echo "RESULT PASS ./app Storage & Transfer"
           else
             echo "RESULT FAIL ./app Storage & Transfer"
