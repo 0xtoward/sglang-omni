@@ -1,4 +1,4 @@
-name: Test PR 5303 on Windows
+name: Test PR 5305 on Windows
 
 on:
   push:
@@ -11,29 +11,33 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
-  pr-5303:
-    name: PR 5303 Rebased on Windows
+  pr-5305:
+    name: PR 5305 Rebased on Windows
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
       run:
         shell: bash
     steps:
-      - name: Checkout PR 5303
+      - name: Checkout PR 5305
         run: |
           set -euo pipefail
           git config --global core.autocrlf false
           git init .
-          git fetch --depth 1 https://github.com/sgl-project/sglang-omni.git refs/pull/5303/head
+          git fetch --depth 1 https://github.com/sgl-project/sglang-omni.git refs/pull/5305/head
           git checkout -f FETCH_HEAD
           got="$(git rev-parse HEAD)"
-          echo "Checked out PR 5303 HEAD: $got"
-          test "$got" = "49645958658677d6c54b02ca9d92a9e1398a6d4c"
+          echo "Checked out PR 5305 HEAD: $got"
+          test "$got" = "f2c6c833ad85b1afb1adadb16f576841a72af3e5"
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: Voxt/go.mod
           cache: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Fetch and verify MyGo SQLite DLL
         working-directory: Voxt
@@ -47,18 +51,18 @@ jobs:
           echo "$sum  $lib" | sha256sum -c -
           echo "MYGO_SQLITE_LIBRARY=$(cygpath -w "$lib")" >> "$GITHUB_ENV"
 
-      - name: Run PR 5303 vet, tests, and Windows app build
+      - name: Run PR 5305 vet, tests, builds, selftest, and Python verify scripts
         working-directory: Voxt
         run: |
           failed=0
           echo "=== Running go vet ==="
-          if CGO_ENABLED=0 go vet ./internal/store/sqlitestore ./internal/datadir ./internal/archtest ./app; then
+          if CGO_ENABLED=0 go vet ./internal/store/sqlitestore ./internal/datadir ./internal/transfer ./internal/models ./internal/secrets ./internal/settings ./internal/snippet ./internal/i18n ./internal/archtest ./cmd/voxt-sync ./app; then
             echo "RESULT PASS go vet"
           else
             echo "RESULT FAIL go vet"
             failed=1
           fi
-          for pkg in ./internal/store/sqlitestore ./internal/datadir ./internal/archtest; do
+          for pkg in ./internal/store/sqlitestore ./internal/datadir ./internal/transfer ./internal/models ./internal/secrets ./internal/settings ./internal/snippet ./internal/i18n ./internal/archtest ./cmd/voxt-sync; do
             echo "=== Testing $pkg ==="
             if CGO_ENABLED=0 go test -v -count=1 -timeout=5m "$pkg"; then
               echo "RESULT PASS $pkg"
@@ -67,11 +71,55 @@ jobs:
               failed=1
             fi
           done
-          echo "=== Building ./app voxt-5303.exe ==="
-          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-5303.exe" ./app; then
-            echo "RESULT PASS build ./app voxt-5303.exe"
+          echo "=== Testing ./app Storage & Transfer ==="
+          if CGO_ENABLED=0 go test -v -count=1 -timeout=10m -run 'Test(Storage|SettingsTransfer|SettingsApply|SettingsCLI)' ./app; then
+            echo "RESULT PASS ./app Storage & Transfer"
           else
-            echo "RESULT FAIL build ./app voxt-5303.exe"
+            echo "RESULT FAIL ./app Storage & Transfer"
+            failed=1
+          fi
+          echo "=== Building voxt-sync.exe ==="
+          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-sync.exe" ./cmd/voxt-sync; then
+            echo "RESULT PASS build ./cmd/voxt-sync"
+          else
+            echo "RESULT FAIL build ./cmd/voxt-sync"
+            failed=1
+          fi
+          echo "=== Building voxt-5305.exe ==="
+          if CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/voxt-5305.exe" ./app; then
+            echo "RESULT PASS build ./app"
+          else
+            echo "RESULT FAIL build ./app"
+            failed=1
+          fi
+          echo "=== Running voxt-sync.exe selftest ==="
+          if "$RUNNER_TEMP/bin/voxt-sync.exe" selftest; then
+            echo "RESULT PASS voxt-sync.exe selftest"
+          else
+            echo "RESULT FAIL voxt-sync.exe selftest"
+            failed=1
+          fi
+          sync_cli="$(cygpath -w "$RUNNER_TEMP/bin/voxt-sync.exe")"
+          src_dir="$(cygpath -w "$(pwd)")"
+          echo "=== Running verify-settings.py ==="
+          if python scripts/verify-settings.py --cli "$sync_cli"; then
+            echo "RESULT PASS verify-settings.py"
+          else
+            echo "RESULT FAIL verify-settings.py"
+            failed=1
+          fi
+          echo "=== Running verify-watch.py ==="
+          if python scripts/verify-watch.py --cli "$sync_cli"; then
+            echo "RESULT PASS verify-watch.py"
+          else
+            echo "RESULT FAIL verify-watch.py"
+            failed=1
+          fi
+          echo "=== Running verify-replicas.py ==="
+          if python scripts/verify-replicas.py --cli "$sync_cli" --source "$src_dir"; then
+            echo "RESULT PASS verify-replicas.py"
+          else
+            echo "RESULT FAIL verify-replicas.py"
             failed=1
           fi
           exit "$failed"
