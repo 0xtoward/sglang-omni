@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
+import os
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -40,6 +44,53 @@ from sglang_omni.utils.json import JsonValue
 
 MAX_AUDIO_TEXT_RATIO = 6
 MAX_AUDIO_TEXT_SLACK = 10
+REFERENCE_LATENT_CACHE_CAPACITY = 64
+
+ReferenceCacheKey = tuple[str, str, str, int, int]
+
+
+class ReferenceLatentCache:
+    """Thread-safe LRU cache for encoded reference latents keyed by audio digest."""
+
+    def __init__(self, max_entries: int = REFERENCE_LATENT_CACHE_CAPACITY) -> None:
+        self.max_entries = max_entries
+        self.lock = threading.Lock()
+        self.entries: OrderedDict[
+            ReferenceCacheKey, tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
+
+    def get(
+        self, reference_key: ReferenceCacheKey, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        with self.lock:
+            cached = self.entries.get(reference_key)
+            if cached is None:
+                return None
+            else:
+                self.entries.move_to_end(reference_key)
+                return cached[0].to(device=device), cached[1].to(device=device)
+
+    def put(
+        self,
+        reference_key: ReferenceCacheKey,
+        encoded_latents: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        cpu_pair = (
+            encoded_latents[0].detach().cpu(),
+            encoded_latents[1].detach().cpu(),
+        )
+        with self.lock:
+            self.entries[reference_key] = cpu_pair
+            self.entries.move_to_end(reference_key)
+            while len(self.entries) > self.max_entries:
+                self.entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self.lock:
+            self.entries.clear()
+
+
+REFERENCE_LATENT_CACHE = ReferenceLatentCache()
 
 
 def config_value(
@@ -110,6 +161,8 @@ class VoxCPMSGLangRequestData(SGLangARRequestData):
     engine_start_s: float = 0.0
     generated_latents: list[torch.Tensor] = field(default_factory=list)
     generated_audio: list[torch.Tensor] = field(default_factory=list)
+    generated_pcm16: list[bytes] = field(default_factory=list)
+    step_count_done: int = 0
     stop_step: int | None = None
     finish_kind: str | None = None
     is_streaming: bool = False
@@ -165,6 +218,26 @@ def encode_reference(
         )
         response.raise_for_status()
         source = response.content
+    elif isinstance(source, str) and os.path.isfile(source):
+        with open(source, "rb") as audio_file:
+            source = audio_file.read()
+    else:
+        pass
+    reference_key: ReferenceCacheKey | None = None
+    if isinstance(source, bytes):
+        digest = hashlib.sha256(source).hexdigest()
+        reference_key = (
+            digest,
+            padding_mode,
+            variant,
+            int(patch_size),
+            int(feat_dim),
+        )
+        cached = REFERENCE_LATENT_CACHE.get(reference_key, device)
+        if cached is not None:
+            return cached
+        else:
+            pass
     else:
         pass
     if variant == "voxcpm2":
@@ -216,7 +289,12 @@ def encode_reference(
             .reshape(-1, feat_dim)
             .float()
         )
-    return flat.reshape(-1, patch_size, feat_dim), flat
+    encoded_pair = (flat.reshape(-1, patch_size, feat_dim), flat)
+    if reference_key is not None:
+        REFERENCE_LATENT_CACHE.put(reference_key, encoded_pair)
+    else:
+        pass
+    return encoded_pair
 
 
 def build_prompt_tensors(
@@ -340,6 +418,10 @@ class ResetRequest(Protocol):
     def __call__(self, request_id: str) -> None: ...
 
 
+class FlushAudioQueue(Protocol):
+    def __call__(self) -> None: ...
+
+
 class RequestBuilder(Protocol):
     def __call__(self, payload: StagePayload) -> VoxCPMSGLangRequestData: ...
 
@@ -356,6 +438,7 @@ def make_voxcpm_scheduler_adapters(
     variant: Literal["voxcpm", "voxcpm2"],
     reset_request: ResetRequest,
     decode_whole_utterance: bool = False,
+    flush_audio: FlushAudioQueue | None = None,
 ) -> tuple[RequestBuilder, ResultAdapter]:
     def request_builder(payload: StagePayload) -> VoxCPMSGLangRequestData:
         state = VoxCPMState.from_dict(payload.data)
@@ -471,6 +554,10 @@ def make_voxcpm_scheduler_adapters(
     def result_adapter(data: VoxCPMSGLangRequestData) -> StagePayload:
         request_id = data.stage_payload.request_id
         try:
+            if flush_audio is not None:
+                flush_audio()
+            else:
+                pass
             payload = data.stage_payload
             state = data.state
             assert state is not None
@@ -500,6 +587,30 @@ def make_voxcpm_scheduler_adapters(
                 device = next(vae.parameters()).device
                 decoded = vae.decode(latents.to(device).transpose(0, 1).unsqueeze(0))
                 waveform = decoded.flatten()[prefix_samples:].cpu()
+            elif data.generated_pcm16:
+                pcm_bytes = b"".join(data.generated_pcm16)
+                sample_rate = int(vae.out_sample_rate)
+                state.sample_rate = sample_rate
+                state.prompt_tokens = int(data.input_ids.shape[0])
+                state.completion_tokens = data.step_count_done or len(
+                    data.generated_pcm16
+                )
+                state.engine_time_s = time.perf_counter() - data.engine_start_s
+                payload.data = state.to_dict()
+                payload.data.update(
+                    {
+                        "audio_data": pcm_bytes,
+                        "sample_rate": sample_rate,
+                        "modality": "audio",
+                    }
+                )
+                usage = build_usage(state)
+                if usage is not None:
+                    payload.data["usage"] = usage
+                else:
+                    pass
+                payload.data["finish_reason"] = data.finish_kind or "stop"
+                return payload
             elif data.generated_audio:
                 waveform = torch.cat(data.generated_audio, dim=-1)
             else:
