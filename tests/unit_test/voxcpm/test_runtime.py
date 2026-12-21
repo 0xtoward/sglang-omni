@@ -133,7 +133,7 @@ def test_whole_utterance_preserves_stream_and_trims_history(
     builder = engine_builder.VoxCPMEngineBuilder(variant=variant)
     builder.tokenizer = tokenizer
     builder.vae = vae
-    builder.runner = SimpleNamespace(reset_request=reset)
+    builder.runner = SimpleNamespace(reset_request=reset, flush_audio_queue=Mock())
     build, finish = builder.make_adapters(model)
     history = torch.tensor([[0.1], [0.2]])
     request = build(
@@ -1539,3 +1539,62 @@ def test_runner_dispatches_diffusion_by_step_count(steps: tuple[int, int]) -> No
         graph.assert_not_called()
         eager.assert_called_once()
         assert eager.call_args.kwargs["inference_timesteps"].tolist() == list(steps)
+
+
+def test_reference_latent_cache_reuses_entries_and_isolates_padding_modes(
+    tmp_path: Path,
+) -> None:
+    engine_io.REFERENCE_LATENT_CACHE.clear()
+    wav_path = tmp_path / "reference.wav"
+    waveform = np.linspace(-0.25, 0.25, 320, dtype=np.float32)
+    soundfile.write(wav_path, waveform, 16000)
+    encode_calls = 0
+
+    class CountingAudioVAE:
+        sample_rate = 16000
+        encoder_chunk_size = 160
+
+        def encode(self, audio: torch.Tensor, sample_rate: int) -> torch.Tensor:
+            nonlocal encode_calls
+            assert sample_rate == 16000
+            encode_calls += 1
+            frames = audio.shape[-1] // self.encoder_chunk_size
+            return torch.full((1, 4, frames), float(encode_calls))
+
+    vae = CountingAudioVAE()
+    try:
+        first_left, _ = engine_io.encode_reference(
+            str(wav_path),
+            vae=vae,
+            device=torch.device("cpu"),
+            patch_size=2,
+            feat_dim=4,
+            padding_mode="left",
+            variant="voxcpm2",
+        )
+        second_left, _ = engine_io.encode_reference(
+            str(wav_path),
+            vae=vae,
+            device=torch.device("cpu"),
+            patch_size=2,
+            feat_dim=4,
+            padding_mode="left",
+            variant="voxcpm2",
+        )
+        first_right, _ = engine_io.encode_reference(
+            str(wav_path),
+            vae=vae,
+            device=torch.device("cpu"),
+            patch_size=2,
+            feat_dim=4,
+            padding_mode="right",
+            variant="voxcpm2",
+        )
+    finally:
+        engine_io.REFERENCE_LATENT_CACHE.clear()
+
+    assert encode_calls == 2, "cached reference audio must skip repeat VAE encoding"
+    torch.testing.assert_close(second_left, first_left)
+    assert not torch.equal(
+        first_right, first_left
+    ), "distinct padding modes must not share cached reference latents"
