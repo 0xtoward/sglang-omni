@@ -52,7 +52,7 @@ jobs:
           $lab = "$env:RUNNER_TEMP\lab"
           New-Item -ItemType Directory -Force -Path "$lab\dl", "$lab\sherpa", "$lab\models", "$lab\opt_models" | Out-Null
 
-          curl.exe -fsSL -L -o "$lab\dl\sherpa-win.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts-lib.tar.bz2"
+          curl.exe -fsSL -L -o "$lab\dl\sherpa-win.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts.tar.bz2"
           tar -xf "$lab\dl\sherpa-win.tar.bz2" -C "$lab\sherpa"
 
           curl.exe -fsSL -L -o "$lab\dl\xasr.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03.tar.bz2"
@@ -141,7 +141,7 @@ jobs:
           $lab = "$env:RUNNER_TEMP\lab"
           New-Item -ItemType Directory -Force -Path "$lab\dl", "$lab\sherpa", "$lab\models", "$lab\opt_models" | Out-Null
 
-          curl.exe -fsSL -L -o "$lab\dl\sherpa-win.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts-lib.tar.bz2"
+          curl.exe -fsSL -L -o "$lab\dl\sherpa-win.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts.tar.bz2"
           tar -xf "$lab\dl\sherpa-win.tar.bz2" -C "$lab\sherpa"
 
           curl.exe -fsSL -L -o "$lab\dl\xasr.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03.tar.bz2"
@@ -194,7 +194,7 @@ jobs:
 
   mac-cpu-asr-aasr917:
     if: github.repository == '0xtoward/sglang-omni'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
