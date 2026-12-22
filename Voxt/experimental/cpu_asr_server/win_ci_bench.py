@@ -138,14 +138,14 @@ def load_voxt_eval(eval_dir: Path, work_dir: Path) -> list[dict]:
     return clips
 
 
-def load_aasr_150(work_dir: Path) -> list[dict]:
+def load_aasr_split(work_dir: Path, full: bool = False) -> tuple[list[dict], list[dict]]:
     rev = "802577d4ee1424653b0152e9e37b7b4a1fa5efbf"
     base_url = f"https://huggingface.co/datasets/Andrew0425/AASR-Bench/resolve/{rev}"
-    aasr_dir = work_dir / "aasr_150"
+    aasr_dir = work_dir / ("aasr_917" if full else "aasr_150")
     (aasr_dir / "raw").mkdir(parents=True, exist_ok=True)
     (aasr_dir / "wav16").mkdir(parents=True, exist_ok=True)
 
-    limits = httpx.Limits(max_connections=24, max_keepalive_connections=24)
+    limits = httpx.Limits(max_connections=32, max_keepalive_connections=32)
     with httpx.Client(timeout=60.0, follow_redirects=True, limits=limits) as cli:
         bm_path = aasr_dir / "benchmark.jsonl"
         if not bm_path.exists():
@@ -179,7 +179,9 @@ def load_aasr_150(work_dir: Path) -> list[dict]:
                     need -= 1
             return chosen
 
-        sub = pick("zh", 83) + pick("en", 67)
+        e150 = pick("zh", 83) + pick("en", 67)
+        e150_ids = {rec["source_record_id"] for rec in e150}
+        target_recs = all_recs if full else e150
 
         def fetch_and_resample(rec: dict) -> dict:
             raw_p = aasr_dir / "raw" / Path(rec["audio"]).name
@@ -199,10 +201,7 @@ def load_aasr_150(work_dir: Path) -> list[dict]:
                     sr = w.getframerate()
                     pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
                 if sr != 16000:
-                    if sr == 24000:
-                        pcm16 = resample_poly(pcm, 2, 3)
-                    else:
-                        pcm16 = resample_poly(pcm, 16000, sr)
+                    pcm16 = resample_poly(pcm, 2, 3) if sr == 24000 else resample_poly(pcm, 16000, sr)
                 else:
                     pcm16 = pcm
                 i16 = np.clip(pcm16 * 32767.0, -32768, 32767).astype(np.int16)
@@ -221,11 +220,13 @@ def load_aasr_150(work_dir: Path) -> list[dict]:
                 "clean": rec["clean"],
                 "dur_s": round(dur, 3),
                 "is_long": dur > 25.0,
+                "in_150": rec["source_record_id"] in e150_ids,
                 "wav": str(w16_p),
             }
 
-        with ThreadPoolExecutor(max_workers=12) as ex:
-            return list(ex.map(fetch_and_resample, sub))
+        with ThreadPoolExecutor(max_workers=20) as ex:
+            loaded = list(ex.map(fetch_and_resample, target_recs))
+        return loaded, [x for x in loaded if x["in_150"]]
 
 
 def run_server_suite(
@@ -285,10 +286,10 @@ def run_server_suite(
                 files={"file": ("w.wav", Path(wc["wav"]).read_bytes(), "audio/wav")},
             ).raise_for_status()
 
-        def run_set(clips: list[dict]) -> list[dict]:
+        def run_set(label: str, clips: list[dict]) -> list[dict]:
             nonlocal peak_rss
             recs = []
-            for c in clips:
+            for i, c in enumerate(clips, 1):
                 wb = Path(c["wav"]).read_bytes()
                 t1 = time.monotonic()
                 r = client.post(
@@ -297,14 +298,17 @@ def run_server_suite(
                 )
                 r.raise_for_status()
                 dt = round((time.monotonic() - t1) * 1000.0, 2)
-                rss = ps.memory_info().rss
-                if rss > peak_rss:
-                    peak_rss = rss
+                if i % 20 == 0 or i == len(clips):
+                    rss = ps.memory_info().rss
+                    if rss > peak_rss:
+                        peak_rss = rss
                 recs.append({**c, "hypothesis": r.json()["text"], "latency_ms": dt})
+                if len(clips) > 50 and (i % 150 == 0 or i == len(clips)):
+                    print(f"  [{tag}/{label}] {i}/{len(clips)} done", flush=True)
             return recs
 
-        v_recs = run_set(voxt_clips)
-        a_recs = run_set(aasr_clips)
+        v_recs = run_set("voxt", voxt_clips) if voxt_clips else []
+        a_recs = run_set("aasr", aasr_clips)
     finally:
         client.close()
         try:
@@ -316,14 +320,18 @@ def run_server_suite(
         except Exception:
             proc.kill()
 
-    return {
+    out = {
         "tag": tag,
         "threads": threads,
         "load_s": load_s,
         "peak_rss_mib": round(peak_rss / 1048576.0, 1),
-        "voxt_eval_31": score_eval_clips(v_recs, "oral"),
-        "aasr_bench_150": score_eval_clips(a_recs, "oral"),
+        "aasr_bench": score_eval_clips(a_recs, "oral"),
     }
+    if v_recs:
+        out["voxt_eval_31"] = score_eval_clips(v_recs, "oral")
+    if len(a_recs) > 150:
+        out["aasr_bench_150"] = score_eval_clips([r for r in a_recs if r.get("in_150")], "oral")
+    return out
 
 
 def main():
@@ -334,13 +342,16 @@ def main():
     ap.add_argument("--opt-encoder", required=True)
     ap.add_argument("--vad-path", required=True)
     ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--aasr-full", action="store_true")
+    ap.add_argument("--funasr-dir", default="")
+    ap.add_argument("--out-json", default="win_bench_results.json")
     args = ap.parse_args()
 
     work = Path(args.work_dir)
     voxt_clips = load_voxt_eval(Path(args.repo_root) / "Voxt" / "testdata" / "eval", work)
-    aasr_clips = load_aasr_150(work)
+    aasr_clips, e150_clips = load_aasr_split(work, full=args.aasr_full)
     print(f"SYSTEM: {platform.platform()} machine={platform.machine()} cpus={os.cpu_count()} mem_gb={round(psutil.virtual_memory().total/1e9, 1)}")
-    print(f"CORPUS: voxt_eval={len(voxt_clips)} aasr_150={len(aasr_clips)}", flush=True)
+    print(f"CORPUS: voxt_eval={len(voxt_clips)} aasr_main={len(aasr_clips)} aasr_150={len(e150_clips)}", flush=True)
 
     results = {}
     for tag, extra in [
@@ -348,12 +359,22 @@ def main():
         ("win_xasr_optimized_t4", ["--encoder", args.opt_encoder]),
     ]:
         r = run_server_suite(
-            tag, Path(args.server_exe), Path(args.xasr_dir), Path(args.vad_path), extra, voxt_clips, aasr_clips, threads=4
+            tag, Path(args.server_exe), Path(args.xasr_dir), Path(args.vad_path), extra,
+            [] if args.aasr_full else voxt_clips, aasr_clips, threads=4,
         )
         results[tag] = r
         print(f"WIN_BENCH {tag}: {json.dumps(r, ensure_ascii=False)}", flush=True)
 
-    Path("win_bench_results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    if args.funasr_dir and Path(args.funasr_dir).exists():
+        rf = run_server_suite(
+            "win_funasr_nano_150_t4", Path(args.server_exe), Path(args.funasr_dir), Path(args.vad_path),
+            ["--model-kind", "funasr_nano", "--vad-bypass-max-s", "14.0", "--vad-chunk-max-s", "12.0"],
+            [], e150_clips, threads=4,
+        )
+        results["win_funasr_nano_150_t4"] = rf
+        print(f"WIN_BENCH win_funasr_nano_150_t4: {json.dumps(rf, ensure_ascii=False)}", flush=True)
+
+    Path(args.out_json).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 if __name__ == "__main__":
