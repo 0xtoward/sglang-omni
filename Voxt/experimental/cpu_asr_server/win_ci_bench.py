@@ -263,19 +263,21 @@ def run_server_suite(
         assert hr.status_code == 200 and hr.json()["status"] == "healthy", hr.text
         mr = client.get(f"{base}/v1/models")
         assert mr.status_code == 200, mr.text
+        smoke_wav = Path((voxt_clips or aasr_clips)[0]["wav"]).read_bytes()
         vr = client.post(
             f"{base}/v1/vad/speech_timestamps",
-            files={"file": ("s.wav", Path(voxt_clips[0]["wav"]).read_bytes(), "audio/wav")},
+            files={"file": ("s.wav", smoke_wav, "audio/wav")},
         )
         assert vr.status_code == 200 and len(vr.json()["timestamps"]) >= 1, vr.text
         sr = client.post(
             f"{base}/v1/audio/transcriptions",
-            files={"file": ("s.wav", Path(voxt_clips[0]["wav"]).read_bytes(), "audio/wav")},
+            files={"file": ("s.wav", smoke_wav, "audio/wav")},
             data={"stream": "true"},
         )
         assert sr.status_code == 200 and "transcript.text.done" in sr.text and "[DONE]" in sr.text, sr.text
 
-        for wc in (voxt_clips[0], voxt_clips[6]):
+        warm_src = voxt_clips if voxt_clips else aasr_clips
+        for wc in (warm_src[0], warm_src[min(6, len(warm_src) - 1)]):
             client.post(
                 f"{base}/v1/audio/transcriptions",
                 files={"file": ("w.wav", Path(wc["wav"]).read_bytes(), "audio/wav")},

@@ -194,7 +194,7 @@ jobs:
 
   mac-cpu-asr-aasr917:
     if: github.repository == '0xtoward/sglang-omni'
-    runs-on: macos-26
+    runs-on: macos-14
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
