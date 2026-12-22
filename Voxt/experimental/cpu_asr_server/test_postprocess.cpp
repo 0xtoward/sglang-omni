@@ -22,6 +22,7 @@ int main() {
       {"百分之二十点五的增长", "20.5%的增长"},
       {"六英寸的降雨量", "6英寸的降雨量"},
       {"例如， 北卡罗来纳州 网站每年都会重新设计", "例如，北卡罗来纳州 网站每年都会重新设计"},
+      {"联邦调查局 F B I 与 F T I R 监测二零零五财年六点五级地震", "联邦调查局 FBI 与 FTIR 监测2005财年6.5级地震"},
   };
   int fail = 0;
   for (const auto& c : cases) {
@@ -34,6 +35,16 @@ int main() {
   assert(cpu_asr::SmartJoinChunks({"例如，北京", "今天天气不错"}) == "例如，北京今天天气不错");
   assert(cpu_asr::SmartJoinChunks({"Hello world", "Next sentence"}) == "Hello world Next sentence");
   assert(cpu_asr::SmartJoinChunks({"使用", "TensorRT"}) == "使用 TensorRT");
+  assert(cpu_asr::SmartJoinChunks({
+             "and fretting each other.",
+             "instead of pulling this way and fretting each other to death",
+         }) == "and fretting each other. instead of pulling this way and fretting each other to death");
+  assert(cpu_asr::SmartJoinChunks({
+             "instead of pulling this way and that way and fretting each other.",
+             "instead of pulling this way and that way and fretting each other to death",
+         }) == "instead of pulling this way and that way and fretting each other. to death");
+  assert(cpu_asr::SmartJoinChunks({"中国的古代的不同时期各有特点", "期各有特点还有很多王朝"}) == "中国的古代的不同时期各有特点还有很多王朝");
+  assert(cpu_asr::SmartJoinChunks({"She heard V. V. V. V. V. V. V. Montmartre"}) == "She heard V. Montmartre");
   if (fail != 0) return 1;
   std::cout << "ALL_POSTPROCESS_CPP_TESTS_PASSED (" << cases.size() << " + 3)\n";
   return 0;

@@ -3,6 +3,7 @@
 
 #include "sherpa-onnx/c-api/c-api.h"
 #include "postprocess.hpp"
+#include "zipformer_ort.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -207,6 +208,12 @@ struct ServerConfig {
   std::string tokenizer;
   std::string tokens;
   int threads = 4;
+  int workers = 1;
+  int chunk_threads = 0;  // if > 0 with workers > 1: 1 primary recognizer (threads) + `workers` chunk recognizers (chunk_threads)
+  std::string decoding_method = "greedy_search";
+  int max_active_paths = 4;
+  std::string hotwords_file;
+  float hotwords_score = 1.5f;
   float vad_threshold = 0.35f;
   float vad_min_silence = 0.25f;
   float vad_min_speech = 0.15f;
@@ -215,13 +222,49 @@ struct ServerConfig {
   float vad_chunk_max_s = 26.0f;
   bool use_itn = true;
   bool use_vad = true;
+  bool vad_short = false;  // bypass Silero VAD on <= vad_bypass_max_s when direct_engine_ is used (saves ~12ms/clip)
   bool supervised = false;
   bool prefer_fp32 = false;
+  bool direct_xasr = true;
 };
 
 struct SegmentSpan {
   int64_t start_sample;
   int64_t end_sample;
+};
+
+class RecognizerPool {
+ public:
+  void Add(const SherpaOnnxOfflineRecognizer* rec) {
+    all_.push_back(rec);
+    free_.push_back(rec);
+  }
+  ~RecognizerPool() {
+    for (const auto* r : all_) {
+      if (r) SherpaOnnxDestroyOfflineRecognizer(r);
+    }
+  }
+  const SherpaOnnxOfflineRecognizer* Acquire() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&]() { return !free_.empty(); });
+    const SherpaOnnxOfflineRecognizer* r = free_.back();
+    free_.pop_back();
+    return r;
+  }
+  void Release(const SherpaOnnxOfflineRecognizer* r) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      free_.push_back(r);
+    }
+    cv_.notify_one();
+  }
+  size_t Size() const { return all_.size(); }
+
+ private:
+  std::vector<const SherpaOnnxOfflineRecognizer*> all_;
+  std::vector<const SherpaOnnxOfflineRecognizer*> free_;
+  std::mutex mu_;
+  std::condition_variable cv_;
 };
 
 class Engine {
@@ -232,64 +275,114 @@ class Engine {
     if (kind == "auto") {
       if (!cfg.llm.empty() || !FindModelFile(dir, "llm", !cfg.prefer_fp32).empty()) {
         kind = "funasr_nano";
+      } else if (FindModelFile(dir, "joiner", !cfg.prefer_fp32).empty() &&
+                 !FindModelFile(dir, "decoder", !cfg.prefer_fp32).empty()) {
+        kind = "firered_aed";
       } else {
         kind = "transducer";
       }
     }
 
-    SherpaOnnxOfflineRecognizerConfig rcfg;
-    std::memset(&rcfg, 0, sizeof(rcfg));
-    rcfg.feat_config.sample_rate = 16000;
-    rcfg.feat_config.feature_dim = 80;
-    rcfg.model_config.num_threads = cfg.threads;
-    rcfg.model_config.provider = "cpu";
-    rcfg.model_config.debug = 0;
-    rcfg.decoding_method = "greedy_search";
-    rcfg.max_active_paths = 4;
+    auto make_recognizer = [&](int num_threads) -> const SherpaOnnxOfflineRecognizer* {
+      SherpaOnnxOfflineRecognizerConfig rcfg;
+      std::memset(&rcfg, 0, sizeof(rcfg));
+      rcfg.feat_config.sample_rate = 16000;
+      rcfg.feat_config.feature_dim = 80;
+      rcfg.model_config.num_threads = num_threads;
+      rcfg.model_config.provider = "cpu";
+      rcfg.model_config.debug = 0;
+      rcfg.decoding_method = cfg.decoding_method.c_str();
+      rcfg.max_active_paths = cfg.max_active_paths;
+      if (!cfg.hotwords_file.empty()) {
+        rcfg.hotwords_file = cfg.hotwords_file.c_str();
+        rcfg.hotwords_score = cfg.hotwords_score;
+      }
 
-    std::string tok_path = cfg.tokens.empty() ? (dir / "tokens.txt").string() : cfg.tokens;
-    std::string enc, dec, joi, adaptor, llm, emb, qtok;
-    if (kind == "funasr_nano") {
-      adaptor = !cfg.encoder_adaptor.empty() ? cfg.encoder_adaptor : FindModelFile(dir, "encoder_adaptor", !cfg.prefer_fp32);
-      llm = !cfg.llm.empty() ? cfg.llm : FindModelFile(dir, "llm", !cfg.prefer_fp32);
-      emb = !cfg.embedding.empty() ? cfg.embedding : FindModelFile(dir, "embedding", !cfg.prefer_fp32);
-      if (!cfg.tokenizer.empty()) qtok = cfg.tokenizer;
-      else if (fs::exists(dir / "Qwen3-0.6B")) qtok = (dir / "Qwen3-0.6B").string();
-      else qtok = (dir / "tokenizer").string();
-      if (adaptor.empty() || llm.empty() || emb.empty() || !fs::exists(qtok)) {
-        throw std::runtime_error("missing funasr_nano model files in " + cfg.model_dir);
-      }
-      rcfg.model_config.funasr_nano.encoder_adaptor = adaptor.c_str();
-      rcfg.model_config.funasr_nano.llm = llm.c_str();
-      rcfg.model_config.funasr_nano.embedding = emb.c_str();
-      rcfg.model_config.funasr_nano.tokenizer = qtok.c_str();
-      rcfg.model_config.funasr_nano.max_new_tokens = 512;
-      rcfg.model_config.funasr_nano.temperature = 0.0f;
-      rcfg.model_config.funasr_nano.top_p = 1.0f;
-      rcfg.model_config.funasr_nano.seed = 42;
-      rcfg.model_config.funasr_nano.itn = 1;
-      rcfg.model_config.tokens = "";
-    } else {
-      enc = !cfg.encoder.empty() ? cfg.encoder : FindModelFile(dir, "encoder", !cfg.prefer_fp32);
-      dec = !cfg.decoder.empty() ? cfg.decoder : FindModelFile(dir, "decoder", !cfg.prefer_fp32);
-      joi = !cfg.joiner.empty() ? cfg.joiner : FindModelFile(dir, "joiner", !cfg.prefer_fp32);
-      if (enc.empty() || dec.empty() || joi.empty() || !fs::exists(tok_path)) {
-        throw std::runtime_error("missing transducer model files in " + cfg.model_dir);
-      }
-      rcfg.model_config.transducer.encoder = enc.c_str();
-      rcfg.model_config.transducer.decoder = dec.c_str();
-      rcfg.model_config.transducer.joiner = joi.c_str();
-      rcfg.model_config.tokens = tok_path.c_str();
-      if (fs::exists(dir / "bpe.model") || fs::exists(dir / "bpe.vocab")) {
-        rcfg.model_config.modeling_unit = "bpe";
+      std::string tok_path = cfg.tokens.empty() ? (dir / "tokens.txt").string() : cfg.tokens;
+      std::string enc, dec, joi, bpe_vocab_path, adaptor, llm, emb, qtok;
+      if (kind == "funasr_nano") {
+        adaptor = !cfg.encoder_adaptor.empty() ? cfg.encoder_adaptor : FindModelFile(dir, "encoder_adaptor", !cfg.prefer_fp32);
+        llm = !cfg.llm.empty() ? cfg.llm : FindModelFile(dir, "llm", !cfg.prefer_fp32);
+        emb = !cfg.embedding.empty() ? cfg.embedding : FindModelFile(dir, "embedding", !cfg.prefer_fp32);
+        if (!cfg.tokenizer.empty()) qtok = cfg.tokenizer;
+        else if (fs::exists(dir / "Qwen3-0.6B")) qtok = (dir / "Qwen3-0.6B").string();
+        else qtok = (dir / "tokenizer").string();
+        if (adaptor.empty() || llm.empty() || emb.empty() || !fs::exists(qtok)) {
+          throw std::runtime_error("missing funasr_nano model files in " + cfg.model_dir);
+        }
+        rcfg.model_config.funasr_nano.encoder_adaptor = adaptor.c_str();
+        rcfg.model_config.funasr_nano.llm = llm.c_str();
+        rcfg.model_config.funasr_nano.embedding = emb.c_str();
+        rcfg.model_config.funasr_nano.tokenizer = qtok.c_str();
+        rcfg.model_config.funasr_nano.max_new_tokens = 512;
+        rcfg.model_config.funasr_nano.temperature = 0.0f;
+        rcfg.model_config.funasr_nano.top_p = 1.0f;
+        rcfg.model_config.funasr_nano.seed = 42;
+        rcfg.model_config.funasr_nano.itn = 1;
+        rcfg.model_config.tokens = "";
+      } else if (kind == "firered_aed") {
+        enc = !cfg.encoder.empty() ? cfg.encoder : FindModelFile(dir, "encoder", !cfg.prefer_fp32);
+        dec = !cfg.decoder.empty() ? cfg.decoder : FindModelFile(dir, "decoder", !cfg.prefer_fp32);
+        if (enc.empty() || dec.empty() || !fs::exists(tok_path)) {
+          throw std::runtime_error("missing firered_aed model files in " + cfg.model_dir);
+        }
+        rcfg.model_config.fire_red_asr.encoder = enc.c_str();
+        rcfg.model_config.fire_red_asr.decoder = dec.c_str();
+        rcfg.model_config.tokens = tok_path.c_str();
       } else {
-        rcfg.model_config.modeling_unit = "cjkchar";
+        enc = !cfg.encoder.empty() ? cfg.encoder : FindModelFile(dir, "encoder", !cfg.prefer_fp32);
+        dec = !cfg.decoder.empty() ? cfg.decoder : FindModelFile(dir, "decoder", !cfg.prefer_fp32);
+        joi = !cfg.joiner.empty() ? cfg.joiner : FindModelFile(dir, "joiner", !cfg.prefer_fp32);
+        if (enc.empty() || dec.empty() || joi.empty() || !fs::exists(tok_path)) {
+          throw std::runtime_error("missing transducer model files in " + cfg.model_dir);
+        }
+        rcfg.model_config.transducer.encoder = enc.c_str();
+        rcfg.model_config.transducer.decoder = dec.c_str();
+        rcfg.model_config.transducer.joiner = joi.c_str();
+        rcfg.model_config.tokens = tok_path.c_str();
+        if (fs::exists(dir / "bpe.vocab")) {
+          bpe_vocab_path = (dir / "bpe.vocab").string();
+          rcfg.model_config.modeling_unit = "bpe";
+          rcfg.model_config.bpe_vocab = bpe_vocab_path.c_str();
+        } else {
+          rcfg.model_config.modeling_unit = "cjkchar";
+        }
+      }
+      const SherpaOnnxOfflineRecognizer* rec = SherpaOnnxCreateOfflineRecognizer(&rcfg);
+      if (!rec) throw std::runtime_error("SherpaOnnxCreateOfflineRecognizer failed");
+      return rec;
+    };
+
+    if (kind == "transducer" && cfg.direct_xasr && !cfg.prefer_fp32 &&
+        cfg.decoding_method == "greedy_search" && cfg.hotwords_file.empty()) {
+      std::string enc = !cfg.encoder.empty() ? cfg.encoder : FindModelFile(dir, "encoder", true);
+      std::string dec = !cfg.decoder.empty() ? cfg.decoder : FindModelFile(dir, "decoder", false);
+      std::string joi = !cfg.joiner.empty() ? cfg.joiner : FindModelFile(dir, "joiner", true);
+      std::string tok = cfg.tokens.empty() ? (dir / "tokens.txt").string() : cfg.tokens;
+      if (!enc.empty() && !dec.empty() && !joi.empty() && fs::exists(tok)) {
+        try {
+          direct_engine_ = std::make_unique<sglang_zipformer::DirectZipformerEngine>(enc, dec, joi, tok, cfg.threads);
+        } catch (const std::exception& e) {
+          std::cerr << "[direct_xasr fallback] " << e.what() << "\n";
+          direct_engine_.reset();
+        }
       }
     }
 
-    recognizer_ = SherpaOnnxCreateOfflineRecognizer(&rcfg);
-    if (!recognizer_) {
-      throw std::runtime_error("SherpaOnnxCreateOfflineRecognizer failed");
+    if (!direct_engine_) {
+      if (cfg.workers > 1 && cfg.chunk_threads > 0) {
+        primary_pool_.Add(make_recognizer(cfg.threads));
+        for (int i = 0; i < cfg.workers; ++i) {
+          chunk_pool_.Add(make_recognizer(cfg.chunk_threads));
+        }
+        separate_pools_ = true;
+      } else {
+        int n_workers = std::max(1, cfg.workers);
+        for (int i = 0; i < n_workers; ++i) {
+          primary_pool_.Add(make_recognizer(cfg.threads));
+        }
+        separate_pools_ = false;
+      }
     }
 
     if (cfg.use_vad) {
@@ -321,7 +414,6 @@ class Engine {
 
   ~Engine() {
     if (vad_) SherpaOnnxDestroyVoiceActivityDetector(vad_);
-    if (recognizer_) SherpaOnnxDestroyOfflineRecognizer(recognizer_);
   }
 
   std::vector<SegmentSpan> DetectSpeech(const std::vector<float>& audio, float threshold_override = -1.0f) {
@@ -360,19 +452,32 @@ class Engine {
     return segs;
   }
 
-  std::string TranscribeRaw(const float* samples, size_t n) {
+  std::string TranscribeOn(RecognizerPool& pool, const float* samples, size_t n) {
     if (n == 0) return "";
-    const SherpaOnnxOfflineStream* st = SherpaOnnxCreateOfflineStream(recognizer_);
-    SherpaOnnxAcceptWaveformOffline(st, 16000, samples, static_cast<int32_t>(n));
-    {
-      std::lock_guard<std::mutex> lock(asr_mu_);
-      SherpaOnnxDecodeOfflineStream(recognizer_, st);
+    const SherpaOnnxOfflineRecognizer* rec = pool.Acquire();
+    std::string text;
+    try {
+      const SherpaOnnxOfflineStream* st = SherpaOnnxCreateOfflineStream(rec);
+      SherpaOnnxAcceptWaveformOffline(st, 16000, samples, static_cast<int32_t>(n));
+      SherpaOnnxDecodeOfflineStream(rec, st);
+      const SherpaOnnxOfflineRecognizerResult* res = SherpaOnnxGetOfflineStreamResult(st);
+      if (res && res->text) text = res->text;
+      if (res) SherpaOnnxDestroyOfflineRecognizerResult(res);
+      SherpaOnnxDestroyOfflineStream(st);
+    } catch (...) {
+      pool.Release(rec);
+      throw;
     }
-    const SherpaOnnxOfflineRecognizerResult* res = SherpaOnnxGetOfflineStreamResult(st);
-    std::string text = (res && res->text) ? res->text : "";
-    if (res) SherpaOnnxDestroyOfflineRecognizerResult(res);
-    SherpaOnnxDestroyOfflineStream(st);
+    pool.Release(rec);
     return text;
+  }
+
+  std::string TranscribeRaw(const float* samples, size_t n) {
+    if (direct_engine_) {
+      if (n == 0) return "";
+      return direct_engine_->Transcribe(samples, n);
+    }
+    return TranscribeOn(primary_pool_, samples, n);
   }
 
   std::string TranscribeSelective(const std::vector<float>& audio, bool apply_itn) {
@@ -381,6 +486,12 @@ class Engine {
     std::string raw_text;
 
     if (!vad_) {
+      raw_text = TranscribeRaw(audio.data(), audio.size());
+    } else if (direct_engine_ && !cfg_.vad_short && dur_s <= cfg_.vad_bypass_max_s) {
+      // Fast silence guard (< -58 dBFS RMS) avoids running Silero VAD on every short dictation
+      double energy = 0.0;
+      for (float v : audio) energy += static_cast<double>(v) * v;
+      if (energy / static_cast<double>(audio.size()) < 1e-6) return "";
       raw_text = TranscribeRaw(audio.data(), audio.size());
     } else {
       auto segs = DetectSpeech(audio);
@@ -415,7 +526,7 @@ class Engine {
         for (const auto& sp : merged) {
           int64_t cur = sp.start_sample;
           while (sp.end_sample - cur > max_chunk) {
-            int64_t lo = cur + 16 * 16000;
+            int64_t lo = cur + (max_chunk * 6) / 10;
             int64_t hi = std::min(sp.end_sample, cur + max_chunk);
             int64_t best_pos = hi;
             double best_rms = std::numeric_limits<double>::infinity();
@@ -439,15 +550,46 @@ class Engine {
           final_spans.push_back({std::max<int64_t>(0, cur - pad), std::min(n_total, sp.end_sample + pad)});
         }
 
-        std::vector<std::string> pieces;
-        pieces.reserve(final_spans.size());
-        for (const auto& sp : final_spans) {
-          if (sp.end_sample > sp.start_sample) {
-            std::string piece = TranscribeRaw(
-                audio.data() + sp.start_sample,
-                static_cast<size_t>(sp.end_sample - sp.start_sample));
-            if (!piece.empty()) pieces.push_back(std::move(piece));
+        RecognizerPool& pool = separate_pools_ ? chunk_pool_ : primary_pool_;
+        size_t n_spans = final_spans.size();
+        std::vector<std::string> raw_pieces(n_spans);
+        if (!direct_engine_ && n_spans > 1 && pool.Size() > 1) {
+          size_t n_threads = std::min(pool.Size(), n_spans);
+          std::atomic<size_t> next_idx{0};
+          auto worker_fn = [&]() {
+            while (true) {
+              size_t idx = next_idx.fetch_add(1);
+              if (idx >= n_spans) break;
+              const auto& sp = final_spans[idx];
+              if (sp.end_sample > sp.start_sample) {
+                raw_pieces[idx] = TranscribeOn(
+                    pool,
+                    audio.data() + sp.start_sample,
+                    static_cast<size_t>(sp.end_sample - sp.start_sample));
+              }
+            }
+          };
+          std::vector<std::thread> threads;
+          threads.reserve(n_threads - 1);
+          for (size_t t = 1; t < n_threads; ++t) {
+            threads.emplace_back(worker_fn);
           }
+          worker_fn();
+          for (auto& th : threads) th.join();
+        } else {
+          for (size_t idx = 0; idx < n_spans; ++idx) {
+            const auto& sp = final_spans[idx];
+            if (sp.end_sample > sp.start_sample) {
+              raw_pieces[idx] = TranscribeRaw(
+                  audio.data() + sp.start_sample,
+                  static_cast<size_t>(sp.end_sample - sp.start_sample));
+            }
+          }
+        }
+        std::vector<std::string> pieces;
+        pieces.reserve(n_spans);
+        for (auto& p : raw_pieces) {
+          if (!p.empty()) pieces.push_back(std::move(p));
         }
         raw_text = cpu_asr::SmartJoinChunks(pieces);
       }
@@ -467,10 +609,12 @@ class Engine {
 
  private:
   ServerConfig cfg_;
-  const SherpaOnnxOfflineRecognizer* recognizer_ = nullptr;
+  std::unique_ptr<sglang_zipformer::DirectZipformerEngine> direct_engine_;
+  RecognizerPool primary_pool_;
+  RecognizerPool chunk_pool_;
+  bool separate_pools_ = false;
   const SherpaOnnxVoiceActivityDetector* vad_ = nullptr;
   std::string vad_path_loaded_;
-  std::mutex asr_mu_;
   std::mutex vad_mu_;
   std::atomic<int> active_{0};
 };
@@ -790,7 +934,10 @@ ServerConfig ParseArgs(int argc, char** argv) {
     };
     if (f == "--supervised") cfg.supervised = true;
     else if (f == "--no-vad") cfg.use_vad = false;
+    else if (f == "--vad-short") cfg.vad_short = true;
     else if (f == "--no-itn") cfg.use_itn = false;
+    else if (f == "--no-direct") cfg.direct_xasr = false;
+    else if (f == "--direct") cfg.direct_xasr = true;
     else if (f == "--fp32") cfg.prefer_fp32 = true;
     else if (f == "--host") cfg.host = need();
     else if (f == "--port") cfg.port = std::stoi(need());
@@ -799,6 +946,12 @@ ServerConfig ParseArgs(int argc, char** argv) {
     else if (f == "--model-name") cfg.model_name = need();
     else if (f == "--vad-model") cfg.vad_model = need();
     else if (f == "--threads") cfg.threads = std::max(1, std::stoi(need()));
+    else if (f == "--workers") cfg.workers = std::max(1, std::stoi(need()));
+    else if (f == "--chunk-threads") cfg.chunk_threads = std::max(0, std::stoi(need()));
+    else if (f == "--decoding-method") cfg.decoding_method = need();
+    else if (f == "--max-active-paths") cfg.max_active_paths = std::max(1, std::stoi(need()));
+    else if (f == "--hotwords-file") cfg.hotwords_file = need();
+    else if (f == "--hotwords-score") cfg.hotwords_score = std::stof(need());
     else if (f == "--encoder") cfg.encoder = need();
     else if (f == "--decoder") cfg.decoder = need();
     else if (f == "--joiner") cfg.joiner = need();

@@ -80,6 +80,44 @@ inline bool IsCjkOrPunct(char32_t cp) {
   }
 }
 
+inline std::u32string CollapseRepeatLoopU32(const std::u32string& s) {
+  // Collapse >=5 consecutive identical space-separated tokens (e.g. "V. V. V. ...") to 1.
+  std::vector<std::u32string> words;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && s[i] == U' ') ++i;
+    if (i >= s.size()) break;
+    size_t j = i;
+    while (j < s.size() && s[j] != U' ') ++j;
+    words.push_back(s.substr(i, j - i));
+    i = j;
+  }
+  if (words.size() < 5) return s;
+  std::u32string out;
+  for (size_t idx = 0; idx < words.size();) {
+    size_t run = idx + 1;
+    while (run < words.size() && words[run] == words[idx]) ++run;
+    size_t keep = (run - idx >= 5 && words[idx].size() <= 6) ? 1 : (run - idx);
+    for (size_t k = 0; k < keep; ++k) {
+      if (!out.empty()) out.push_back(U' ');
+      out += words[idx];
+    }
+    idx = run;
+  }
+  return out;
+}
+
+inline std::u32string NormalizeTokenForSeam(const std::u32string& w) {
+  std::u32string res;
+  for (char32_t c : w) {
+    if (c >= U'A' && c <= U'Z') res.push_back(c + 32);
+    else if ((c >= U'a' && c <= U'z') || (c >= U'0' && c <= U'9') || (c >= 0x4E00 && c <= 0x9FFF)) {
+      res.push_back(c);
+    }
+  }
+  return res;
+}
+
 inline std::string SmartJoinChunks(const std::vector<std::string>& pieces) {
   std::u32string acc;
   for (const auto& raw : pieces) {
@@ -87,10 +125,83 @@ inline std::string SmartJoinChunks(const std::vector<std::string>& pieces) {
     while (l < r && std::isspace(static_cast<unsigned char>(raw[l]))) ++l;
     while (r > l && std::isspace(static_cast<unsigned char>(raw[r - 1]))) --r;
     if (l >= r) continue;
-    std::u32string u = Utf8ToU32(raw.substr(l, r - l));
+    std::u32string u = CollapseRepeatLoopU32(Utf8ToU32(raw.substr(l, r - l)));
     if (acc.empty()) {
       acc = std::move(u);
-    } else if (IsCjkOrPunct(acc.back()) && IsCjkOrPunct(u.front())) {
+      continue;
+    }
+
+    // Seam overlap deduplication across +-0.20s VAD chunk boundary pads:
+    // 1. Word-level overlap (English / space-separated): >=2 matching normalized words (>=8 chars) or >=3 words
+    struct Span { size_t start, end; std::u32string norm; };
+    auto extract_words = [](const std::u32string& txt) {
+      std::vector<Span> out;
+      size_t i = 0;
+      while (i < txt.size()) {
+        while (i < txt.size() && txt[i] == U' ') ++i;
+        if (i >= txt.size()) break;
+        size_t j = i;
+        while (j < txt.size() && txt[j] != U' ') ++j;
+        auto nm = NormalizeTokenForSeam(txt.substr(i, j - i));
+        if (!nm.empty()) out.push_back({i, j, std::move(nm)});
+        i = j;
+      }
+      return out;
+    };
+    auto aw = extract_words(acc);
+    auto uw = extract_words(u);
+    size_t matched_word_len = 0;
+    size_t max_k = std::min<size_t>({aw.size(), uw.size(), 18});
+    for (size_t k = max_k; k >= 2; --k) {
+      bool ok = true;
+      size_t tot_chars = 0;
+      for (size_t q = 0; q < k; ++q) {
+        if (aw[aw.size() - k + q].norm != uw[q].norm) {
+          ok = false;
+          break;
+        }
+        tot_chars += uw[q].norm.size();
+      }
+      if (ok && (k >= 3 || tot_chars >= 8)) {
+        matched_word_len = uw[k - 1].end;
+        // If previous tail had sentence punctuation replaced at seam, trim leading punct/space in remainder
+        while (matched_word_len < u.size() &&
+               (u[matched_word_len] == U' ' || u[matched_word_len] == U',' ||
+                u[matched_word_len] == U'.' || u[matched_word_len] == U'，' || u[matched_word_len] == U'。')) {
+          ++matched_word_len;
+        }
+        break;
+      }
+    }
+    if (matched_word_len > 0) {
+      u = u.substr(matched_word_len);
+    } else {
+      // 2. CJK-char overlap (>=3 CJK chars shared cleanly between end of acc and start of u)
+      auto is_cjk = [](char32_t c) { return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF); };
+      std::vector<char32_t> ac, uc;
+      std::vector<size_t> u_pos;
+      for (char32_t c : acc) if (is_cjk(c)) ac.push_back(c);
+      for (size_t i = 0; i < u.size(); ++i) if (is_cjk(u[i])) { uc.push_back(u[i]); u_pos.push_back(i); }
+      size_t ck_max = std::min<size_t>({ac.size(), uc.size(), 24});
+      size_t cut_pos = 0;
+      for (size_t k = ck_max; k >= 3; --k) {
+        bool ok = true;
+        for (size_t q = 0; q < k; ++q) {
+          if (ac[ac.size() - k + q] != uc[q]) { ok = false; break; }
+        }
+        if (ok) {
+          cut_pos = u_pos[k - 1] + 1;
+          while (cut_pos < u.size() &&
+                 (u[cut_pos] == U' ' || u[cut_pos] == U'，' || u[cut_pos] == U'。')) {
+            ++cut_pos;
+          }
+          break;
+        }
+      }
+      if (cut_pos > 0) u = u.substr(cut_pos);
+    }
+    if (u.empty()) continue;
+    if (IsCjkOrPunct(acc.back()) && IsCjkOrPunct(u.front())) {
       acc += u;
     } else {
       acc.push_back(U' ');
@@ -209,9 +320,39 @@ inline std::string SmartPostprocess(const std::string& input) {
     s = std::move(t);
   }
 
-  // 2. Years before '年': e.g. 一九九零年 -> 1990年
+  // 1b. Merge spaced-out 3+ uppercase single-letter acronyms: e.g. "F B I" -> "FBI"
+  {
+    auto is_upper = [](char32_t c) { return c >= U'A' && c <= U'Z'; };
+    auto is_alpha = [](char32_t c) { return (c >= U'A' && c <= U'Z') || (c >= U'a' && c <= U'z'); };
+    std::u32string t;
+    t.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+      if (is_upper(s[i]) && (i == 0 || !is_alpha(s[i - 1]))) {
+        size_t j = i;
+        std::u32string letters;
+        letters.push_back(s[j++]);
+        while (j + 1 < s.size() && s[j] == U' ' && is_upper(s[j + 1])) {
+          size_t k = j + 1;
+          if (k + 1 < s.size() && is_alpha(s[k + 1])) break;
+          letters.push_back(s[k]);
+          j = k + 1;
+        }
+        if (letters.size() >= 3 && (j >= s.size() || !is_alpha(s[j]))) {
+          t += letters;
+          i = j;
+          continue;
+        }
+      }
+      t.push_back(s[i++]);
+    }
+    s = std::move(t);
+  }
+
+  // 2. Years before '年' or '财年': e.g. 一九九零年 -> 1990年, 二零零五财年 -> 2005财年
   for (size_t i = 0; i + 4 < s.size(); ++i) {
-    if ((s[i] == U'一' || s[i] == U'二') && s[i + 4] == U'年') {
+    bool is_year = (s[i + 4] == U'年') ||
+                   (i + 5 < s.size() && s[i + 4] == U'财' && s[i + 5] == U'年');
+    if ((s[i] == U'一' || s[i] == U'二') && is_year) {
       int d1 = CnDigitStrictVal(s[i + 1]);
       int d2 = CnDigitStrictVal(s[i + 2]);
       int d3 = CnDigitStrictVal(s[i + 3]);
@@ -293,7 +434,7 @@ inline std::string SmartPostprocess(const std::string& input) {
 
   // 5. Decimals followed by unit markers: <num>点<digits>(?=[%％倍米毫厘公分千公里吨克秒天年万亿个只条])
   {
-    static const std::u32string kDecUnits = U"%％倍米毫厘公分千公里吨克秒天年万亿个只条";
+    static const std::u32string kDecUnits = U"%％倍米毫厘公分千公里吨克秒天年万亿个只条级度";
     std::u32string t;
     for (size_t i = 0; i < s.size();) {
       if (IsCnNumChar(s[i])) {
