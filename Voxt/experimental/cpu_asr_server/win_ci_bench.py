@@ -18,6 +18,7 @@ import httpx
 import numpy as np
 import opencc
 import psutil
+import soundfile as sf
 from rapidfuzz.distance import Levenshtein
 from scipy.signal import resample_poly
 
@@ -88,8 +89,8 @@ def load_voxt_eval(eval_dir: Path, work_dir: Path) -> list[dict]:
     clips = []
     for c in meta["clips"]:
         wp = eval_dir / f"{c['id']}.wav"
-        with wave.open(str(wp), "rb") as w:
-            dur = w.getnframes() / float(w.getframerate())
+        pcm, sr = sf.read(str(wp), dtype="float32")
+        dur = len(pcm) / float(sr)
         item = {
             "id": c["id"],
             "lang": c["lang"],
@@ -197,21 +198,15 @@ def load_aasr_split(work_dir: Path, full: bool = False) -> tuple[list[dict], lis
                                 break
                         except Exception:
                             time.sleep(0.4)
-                with wave.open(str(raw_p), "rb") as w:
-                    sr = w.getframerate()
-                    pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                pcm, sr = sf.read(str(raw_p), dtype="float32")
+                if pcm.ndim > 1:
+                    pcm = pcm.mean(axis=1)
                 if sr != 16000:
                     pcm16 = resample_poly(pcm, 2, 3) if sr == 24000 else resample_poly(pcm, 16000, sr)
                 else:
                     pcm16 = pcm
-                i16 = np.clip(pcm16 * 32767.0, -32768, 32767).astype(np.int16)
-                with wave.open(str(w16_p), "wb") as wo:
-                    wo.setnchannels(1)
-                    wo.setsampwidth(2)
-                    wo.setframerate(16000)
-                    wo.writeframes(i16.tobytes())
-            with wave.open(str(w16_p), "rb") as w:
-                dur = w.getnframes() / float(w.getframerate())
+                sf.write(str(w16_p), np.clip(pcm16, -1.0, 1.0), 16000, subtype="PCM_16")
+            dur = sf.info(str(w16_p)).duration
             return {
                 "id": rec["source_record_id"],
                 "lang": rec["language"],
@@ -343,6 +338,7 @@ def main():
     ap.add_argument("--vad-path", required=True)
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--aasr-full", action="store_true")
+    ap.add_argument("--with-voxt", action="store_true")
     ap.add_argument("--funasr-dir", default="")
     ap.add_argument("--out-json", default="win_bench_results.json")
     args = ap.parse_args()
@@ -360,7 +356,7 @@ def main():
     ]:
         r = run_server_suite(
             tag, Path(args.server_exe), Path(args.xasr_dir), Path(args.vad_path), extra,
-            [] if args.aasr_full else voxt_clips, aasr_clips, threads=4,
+            voxt_clips if (args.with_voxt or not args.aasr_full) else [], aasr_clips, threads=4,
         )
         results[tag] = r
         print(f"WIN_BENCH {tag}: {json.dumps(r, ensure_ascii=False)}", flush=True)

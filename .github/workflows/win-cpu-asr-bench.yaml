@@ -43,7 +43,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install onnx onnxruntime numpy scipy rapidfuzz opencc-python-reimplemented httpx psutil
+          python -m pip install onnx onnxruntime numpy scipy rapidfuzz opencc-python-reimplemented httpx psutil soundfile
 
       - name: Download sherpa-onnx Win-x64, X-ASR int8, and Silero VAD v5
         shell: pwsh
@@ -132,7 +132,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install onnx onnxruntime numpy scipy rapidfuzz opencc-python-reimplemented httpx psutil
+          python -m pip install onnx onnxruntime numpy scipy rapidfuzz opencc-python-reimplemented httpx psutil soundfile
 
       - name: Download sherpa-onnx Win-x64, X-ASR int8, Fun-ASR-Nano int8, Silero VAD v5
         shell: pwsh
@@ -194,7 +194,7 @@ jobs:
 
   mac-cpu-asr-aasr917:
     if: github.repository == '0xtoward/sglang-omni'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -211,7 +211,7 @@ jobs:
       - name: Install Python deps
         run: |
           python -m pip install --upgrade pip
-          python -m pip install onnx onnxruntime numpy scipy rapidfuzz opencc-python-reimplemented httpx psutil
+          python -m pip install onnx onnxruntime numpy scipy rapidfuzz opencc-python-reimplemented httpx psutil soundfile
 
       - name: Download sherpa-onnx osx-arm64, X-ASR int8, and Silero VAD v5
         run: |
@@ -248,6 +248,7 @@ jobs:
             --vad-path "${lab}/models/silero_vad_v5.onnx" \
             --work-dir "${lab}/work" \
             --aasr-full \
+            --with-voxt \
             --out-json "mac_bench_917.json"
 
       - uses: actions/upload-artifact@v4
