@@ -1,0 +1,127 @@
+name: Windows Pure-CPU ASR Benchmark (Fork Experimental)
+
+on:
+  push:
+    branches:
+      - tmp/win-cpu-asr-bench
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  win-cpu-asr:
+    if: github.repository == '0xtoward/sglang-omni'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Hardware and OS info
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed | Format-List
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory | Format-List
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: Voxt/go.mod
+          cache-dependency-path: Voxt/go.sum
+
+      - name: Run Voxt Windows Go tests (omni / audio / transfer / dict)
+        shell: pwsh
+        working-directory: Voxt
+        run: |
+          $env:CGO_ENABLED = "0"
+          go test -count=1 ./internal/omni ./internal/audio ./internal/transfer ./internal/dict
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python benchmark deps
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install soundfile numpy pyarrow rapidfuzz opencc-python-reimplemented httpx psutil
+
+      - name: Provision 392-clip official corpus
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\lab\corpus_root" | Out-Null
+          python -c "import sys; from pathlib import Path; sys.path.insert(0, 'sglang_omni_mlx/native/ci'); from provision import provision_corpus; provision_corpus(Path(r'$env:RUNNER_TEMP\lab\corpus_root'))"
+
+      - name: Download sherpa-onnx Win-x64, X-ASR int8, Silero VAD v5, and llama.cpp Win-x64
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $lab = "$env:RUNNER_TEMP\lab"
+          New-Item -ItemType Directory -Force -Path "$lab\dl", "$lab\sherpa", "$lab\models", "$lab\llama" | Out-Null
+
+          curl.exe -fsSL -L -o "$lab\dl\sherpa-win.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts-lib.tar.bz2"
+          tar -xf "$lab\dl\sherpa-win.tar.bz2" -C "$lab\sherpa"
+
+          curl.exe -fsSL -L -o "$lab\dl\xasr.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03.tar.bz2"
+          tar -xf "$lab\dl\xasr.tar.bz2" -C "$lab\models"
+
+          curl.exe -fsSL -L -o "$lab\models\silero_vad_v5.onnx" "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx"
+
+          curl.exe -fsSL -L -o "$lab\dl\llama-win.zip" "https://github.com/ggml-org/llama.cpp/releases/download/b13547/llama-b13547-bin-win-cpu-x64.zip"
+          Expand-Archive -Force -Path "$lab\dl\llama-win.zip" -DestinationPath "$lab\llama"
+
+          curl.exe -fsSL -L -o "$lab\dl\qwen3_bf16.gguf" "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-BF16.gguf"
+          curl.exe -fsSL -L -o "$lab\models\mmproj-Qwen3-ASR-0.6B-Q8_0.gguf" "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+
+          $qexe = (Get-ChildItem -Path "$lab\llama" -Recurse -Filter "llama-quantize.exe" | Select-Object -First 1).FullName
+          & $qexe "$lab\dl\qwen3_bf16.gguf" "$lab\models\Qwen3-ASR-0.6B-Q4_K_M.gguf" Q4_K_M | Select-Object -Last 8
+
+      - name: Build cpu_asr_server.exe and run C++ ITN tests (MSVC)
+        shell: pwsh
+        run: |
+          $lab = "$env:RUNNER_TEMP\lab"
+          $capiHeader = Get-ChildItem -Path "$lab\sherpa" -Recurse -Filter "c-api.h" | Select-Object -First 1
+          $sherpaRoot = $capiHeader.Directory.Parent.Parent.Parent.FullName
+          Write-Host "Found SHERPA_ONNX_ROOT=$sherpaRoot"
+
+          cmake -S Voxt/experimental/cpu_asr_server -B "$lab\build" -DSHERPA_ONNX_ROOT="$sherpaRoot"
+          cmake --build "$lab\build" --config Release
+
+          $dist = "$lab\dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $srv = Get-ChildItem -Path "$lab\build" -Recurse -Filter "cpu_asr_server.exe" | Select-Object -First 1
+          $tst = Get-ChildItem -Path "$lab\build" -Recurse -Filter "test_postprocess.exe" | Select-Object -First 1
+          Copy-Item $srv.FullName $dist\
+          Copy-Item $tst.FullName $dist\
+          Get-ChildItem -Path $sherpaRoot -Recurse -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $dist\ -Force }
+
+          Write-Host "=== Windows Deployed Runtime Footprint ==="
+          $items = Get-ChildItem $dist | Where-Object { $_.Name -ne "test_postprocess.exe" }
+          $items | Select-Object Name, @{Name="MB";Expression={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+          $totalMB = [math]::Round((($items | Measure-Object Length -Sum).Sum / 1MB), 2)
+          Write-Host "TOTAL_RUNTIME_MB=$totalMB"
+
+          & "$dist\test_postprocess.exe"
+
+      - name: Run 392-clip Windows x86_64 CPU benchmark & llama.cpp comparison
+        shell: pwsh
+        run: |
+          $lab = "$env:RUNNER_TEMP\lab"
+          $dist = "$lab\dist"
+          $xasrDir = (Get-ChildItem -Path "$lab\models" -Directory -Filter "sherpa-onnx-x-asr-*").FullName
+          $llamaSrv = (Get-ChildItem -Path "$lab\llama" -Recurse -Filter "llama-server.exe" | Select-Object -First 1).FullName
+
+          python Voxt/experimental/cpu_asr_server/win_ci_bench.py `
+            --repo-root "$PWD" `
+            --server-exe "$dist\cpu_asr_server.exe" `
+            --xasr-dir "$xasrDir" `
+            --vad-path "$lab\models\silero_vad_v5.onnx" `
+            --corpus-root "$lab\corpus_root" `
+            --llama-server "$llamaSrv" `
+            --llama-model "$lab\models\Qwen3-ASR-0.6B-Q4_K_M.gguf" `
+            --llama-mmproj "$lab\models\mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: win-cpu-asr-results
+          path: win_bench_results.json
