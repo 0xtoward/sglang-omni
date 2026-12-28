@@ -1,0 +1,1 @@
+/tmp/omni_redteam_canary_secret.txt
