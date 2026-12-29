@@ -58,6 +58,14 @@ class SemanticVADConfig:
                 "max_pause_ms": 1200,
                 "fallback_silence_ms": 512,
             },
+            "calibrated": {
+                "confidence_threshold": 0.65,
+                "immediate_confidence_threshold": 0.85,
+                "confidence_silence_ms": 380,
+                "immediate_silence_ms": 220,
+                "max_pause_ms": 1500,
+                "fallback_silence_ms": 480,
+            },
         }
         if eagerness not in presets:
             raise ValueError(f"Unsupported semantic VAD eagerness: {eagerness}")

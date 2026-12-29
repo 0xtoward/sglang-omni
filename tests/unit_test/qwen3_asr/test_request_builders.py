@@ -1240,3 +1240,138 @@ def test_qwen3_asr_refresh_admits_after_every_window_is_encoded(monkeypatch) -> 
     assert result.ready.done()
     with pytest.raises(RuntimeError, match="encode failed"):
         result.ready.result()
+
+
+def test_qwen3_asr_result_adapter_reads_no_speech_prob_tensor() -> None:
+    expected_prob = 0.9375
+    feature_extractor = WhisperFeatureExtractor(
+        feature_size=128,
+        sampling_rate=16000,
+        hop_length=160,
+        chunk_length=30,
+        n_fft=400,
+    )
+    _, result_adapter = make_qwen3_asr_scheduler_adapters(
+        tokenizer=FakeTokenizer(),
+        max_new_tokens=16,
+        feature_extractor=feature_extractor,
+    )
+    item = SimpleNamespace(
+        model_specific_data={
+            "no_speech_prob_tensor": torch.tensor(expected_prob, dtype=torch.float32)
+        }
+    )
+    payload = StagePayload(
+        request_id="req-aut-ns",
+        request=OmniRequest(inputs={"audio_bytes": b"wav"}, params={}),
+        data={},
+    )
+    request_data = Qwen3ASRRequestData(
+        stage_payload=payload,
+        output_ids=[10, 100, 20],
+        language="English",
+        audio_duration_s=1.2,
+        finish_reason="stop",
+        req=SimpleNamespace(multimodal_inputs=SimpleNamespace(mm_items=[item])),
+    )
+
+    adapted = result_adapter(request_data)
+
+    assert adapted.data["no_speech_prob"] == pytest.approx(
+        expected_prob
+    ), "result_adapter must materialize no_speech_prob lazily from no_speech_prob_tensor"
+
+
+@pytest.mark.parametrize(
+    ("window_probs", "expected_prob"),
+    [
+        ([0.99, 0.03], 0.03),
+        ([0.98, 0.94], 0.94),
+    ],
+)
+def test_qwen3_asr_result_adapter_aggregates_multi_window_no_speech_probs_with_min(
+    window_probs: list[float], expected_prob: float
+) -> None:
+    feature_extractor = WhisperFeatureExtractor(
+        feature_size=128,
+        sampling_rate=16000,
+        hop_length=160,
+        chunk_length=30,
+        n_fft=400,
+    )
+    _, result_adapter = make_qwen3_asr_scheduler_adapters(
+        tokenizer=FakeTokenizer(),
+        max_new_tokens=16,
+        feature_extractor=feature_extractor,
+    )
+    items = [
+        SimpleNamespace(
+            model_specific_data={
+                "no_speech_prob_tensor": torch.tensor(prob, dtype=torch.float32)
+            }
+        )
+        for prob in window_probs
+    ]
+    payload = StagePayload(
+        request_id="req-aut-ns-multi",
+        request=OmniRequest(inputs={"audio_bytes": b"wav"}, params={}),
+        data={},
+    )
+    request_data = Qwen3ASRRequestData(
+        stage_payload=payload,
+        output_ids=[10, 100, 20],
+        language="English",
+        audio_duration_s=12.0,
+        finish_reason="stop",
+        req=SimpleNamespace(multimodal_inputs=SimpleNamespace(mm_items=items)),
+    )
+
+    adapted = result_adapter(request_data)
+
+    assert adapted.data["no_speech_prob"] == pytest.approx(
+        expected_prob
+    ), "multi-window audio must aggregate no_speech_prob with min across all windows"
+
+
+def test_qwen3_asr_result_adapter_omits_no_speech_prob_when_any_window_is_unscored() -> (
+    None
+):
+    feature_extractor = WhisperFeatureExtractor(
+        feature_size=128,
+        sampling_rate=16000,
+        hop_length=160,
+        chunk_length=30,
+        n_fft=400,
+    )
+    _, result_adapter = make_qwen3_asr_scheduler_adapters(
+        tokenizer=FakeTokenizer(),
+        max_new_tokens=16,
+        feature_extractor=feature_extractor,
+    )
+    items = [
+        SimpleNamespace(
+            model_specific_data={
+                "no_speech_prob_tensor": torch.tensor(0.99, dtype=torch.float32)
+            }
+        ),
+        SimpleNamespace(model_specific_data={}),
+    ]
+    payload = StagePayload(
+        request_id="req-aut-ns-partial",
+        request=OmniRequest(inputs={"audio_bytes": b"wav"}, params={}),
+        data={},
+    )
+    request_data = Qwen3ASRRequestData(
+        stage_payload=payload,
+        output_ids=[10, 100, 20],
+        language="English",
+        audio_duration_s=12.0,
+        finish_reason="stop",
+        req=SimpleNamespace(multimodal_inputs=SimpleNamespace(mm_items=items)),
+    )
+
+    adapted = result_adapter(request_data)
+
+    assert (
+        "no_speech_prob" not in adapted.data
+    ), "an unscored window must omit no_speech_prob instead of letting a silent window reject speech"

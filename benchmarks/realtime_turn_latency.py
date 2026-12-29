@@ -34,7 +34,7 @@ SILENCE_MARGIN_MS = 2 * PACKET_MS
 PLAYOUT_GAP_MS = 300
 
 TurnDetectionType = Literal["server_vad", "semantic_vad"]
-Eagerness = Literal["low", "medium", "high", "auto"]
+Eagerness = Literal["low", "medium", "high", "calibrated", "auto"]
 
 
 class RealtimeClient:
@@ -144,7 +144,7 @@ def required_silence_ms(
     elif eagerness == "auto":
         wait_ms = max(
             SemanticVADConfig.from_eagerness(preset).max_pause_ms
-            for preset in ("low", "medium", "high")
+            for preset in ("low", "medium", "high", "calibrated")
         )
     else:
         wait_ms = SemanticVADConfig.from_eagerness(eagerness).max_pause_ms
@@ -385,7 +385,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--eagerness",
-        choices=("low", "medium", "high", "auto"),
+        choices=("low", "medium", "high", "calibrated", "auto"),
         default="medium",
         help="Semantic VAD turn_detection.eagerness; ignored with server_vad.",
     )

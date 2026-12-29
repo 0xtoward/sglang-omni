@@ -70,6 +70,8 @@ def turn_detection_policy(
     policy: SemanticVADConfig | None,
     eagerness: str,
     settings: Mapping[str, object],
+    *,
+    upgrade_server_vad_to_semantic: bool = False,
 ) -> tuple[TurnDetectionMode, SemanticVADConfig | None]:
     """Resolve a session's semantic, server, or manual turn mode."""
     if "turn_detection" not in settings:
@@ -81,7 +83,10 @@ def turn_detection_policy(
     elif not isinstance(turn_detection, Mapping):
         raise ValueError("turn_detection must be an object")
     elif turn_detection.get("type") == SERVER_VAD:
-        return SERVER_VAD, None
+        if upgrade_server_vad_to_semantic:
+            return SEMANTIC_VAD, SemanticVADConfig.from_eagerness(eagerness)
+        else:
+            return SERVER_VAD, None
     elif turn_detection.get("type") == SEMANTIC_VAD:
         requested = turn_detection.get("eagerness")
         selected_eagerness = (
@@ -90,6 +95,36 @@ def turn_detection_policy(
         return SEMANTIC_VAD, SemanticVADConfig.from_eagerness(selected_eagerness)
     else:
         return mode, policy
+
+
+def detector_config_for_mode(
+    base_config: VADConfig,
+    settings: Mapping[str, object],
+    mode: TurnDetectionMode,
+    policy: SemanticVADConfig | None,
+) -> VADConfig:
+    """Apply turn_detection VAD fields while capping upgraded or calibrated semantic pause windows."""
+    detector_config = turn_detection_config(base_config, settings)
+    if mode == SEMANTIC_VAD:
+        turn_detection = settings.get("turn_detection")
+        upgraded_from_server_vad = (
+            isinstance(turn_detection, Mapping)
+            and turn_detection.get("type") == SERVER_VAD
+        )
+        if policy is not None and (
+            upgraded_from_server_vad or policy.eagerness == "calibrated"
+        ):
+            candidate_silence_ms = min(
+                base_config.silence_duration_ms, policy.candidate_pause_ms
+            )
+        else:
+            candidate_silence_ms = base_config.silence_duration_ms
+        return replace(
+            detector_config,
+            silence_duration_ms=candidate_silence_ms,
+        )
+    else:
+        return detector_config
 
 
 @dataclass(kw_only=True)
@@ -120,11 +155,14 @@ class TurnDetectionHooks(SessionHooks):
         eagerness: str,
         vad_config: VADConfig | None = None,
         new_detector: DetectorFactory | None = None,
+        *,
+        upgrade_server_vad_to_semantic: bool = False,
     ) -> None:
         self.eou_model = eou_model
         self.eagerness = eagerness
         self.vad_config = vad_config or VADConfig()
         self.new_detector = new_detector or SileroSpeechDetector
+        self.upgrade_server_vad_to_semantic = upgrade_server_vad_to_semantic
         self.sessions: dict[SessionIdentity, TurnSession] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
@@ -133,8 +171,11 @@ class TurnDetectionHooks(SessionHooks):
             SemanticVADConfig.from_eagerness(self.eagerness),
             self.eagerness,
             request.params,
+            upgrade_server_vad_to_semantic=self.upgrade_server_vad_to_semantic,
         )
-        detector_config = turn_detection_config(self.vad_config, request.params)
+        detector_config = detector_config_for_mode(
+            self.vad_config, request.params, mode, policy
+        )
         self.sessions[session_identity] = TurnSession(
             detector_session=DetectorSession(
                 detector=self.new_detector(detector_config),
@@ -477,13 +518,16 @@ class TurnDetectionHooks(SessionHooks):
             session.policy,
             self.eagerness,
             settings,
+            upgrade_server_vad_to_semantic=self.upgrade_server_vad_to_semantic,
         )
-        detector_config = turn_detection_config(
+        detector_config = detector_config_for_mode(
             replace(
                 session.detector_session.detector.config,
                 silence_duration_ms=self.vad_config.silence_duration_ms,
             ),
             settings,
+            mode,
+            policy,
         )
         session.detector_session.is_enabled = mode is not None
         if mode is None:
@@ -541,6 +585,7 @@ def create_scheduler(
     *,
     model_path: str = SMART_TURN_MODEL_REPO,
     eagerness: str = "medium",
+    upgrade_server_vad_to_semantic: bool = False,
     threshold: float = VADConfig.threshold,
     prefix_padding_ms: int = VADConfig.prefix_padding_ms,
     silence_duration_ms: int = VADConfig.silence_duration_ms,
@@ -557,7 +602,12 @@ def create_scheduler(
         min_speech_duration_ms=min_speech_duration_ms,
     )
     return SessionScheduler(
-        TurnDetectionHooks(SmartTurnEOU.load(model_path), eagerness, vad_config),
+        TurnDetectionHooks(
+            SmartTurnEOU.load(model_path),
+            eagerness,
+            vad_config,
+            upgrade_server_vad_to_semantic=upgrade_server_vad_to_semantic,
+        ),
         max_open_sessions=max_open_sessions,
         max_concurrency=max_concurrency,
     )

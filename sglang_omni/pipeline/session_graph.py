@@ -702,7 +702,9 @@ class SessionGraphRunner(CoordinatorSessions):
             },
             client_sequences={name: {} for name in nodes},
             tentative_barge_in_policy=(
-                TentativeBargeInPolicy()
+                TentativeBargeInPolicy(
+                    nonblocking_overlap=tentative_barge_in_sources.nonblocking_overlap
+                )
                 if tentative_barge_in_sources is not None
                 else None
             ),

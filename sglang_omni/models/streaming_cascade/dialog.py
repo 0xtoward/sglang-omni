@@ -446,9 +446,18 @@ class Dialog(StreamComponent):
         self.is_user_speaking = False
         # note (luojiaxuan): Whether the graph reports the audio it delivered of a reply this dialog interrupts; a graph without audio does not.
         self.awaits_delivery = True
+        self.defers_speech_started_interrupt = False
 
     def place(self, settings: "ComponentGraphConfig", name: str) -> None:
         self.awaits_delivery = bool(settings.delivery_reporters(name))
+        node_by_name = {node.name: node for node in settings.nodes}
+        self.defers_speech_started_interrupt = any(
+            TRANSCRIPT_FORMAT in formats
+            and source in node_by_name
+            and getattr(node_by_name[source].component, "overlap_gate", None)
+            is not None
+            for source, formats in settings.node(name).edges().items()
+        )
 
     def adopt(self, previous: StreamComponent) -> None:
         if isinstance(previous, Dialog):
@@ -460,6 +469,9 @@ class Dialog(StreamComponent):
             self.reply_turn = previous.reply_turn
             self.reply_origin_group_id = previous.reply_origin_group_id
             self.tentative_barge_in = previous.tentative_barge_in
+            self.defers_speech_started_interrupt = (
+                previous.defers_speech_started_interrupt
+            )
             self.pending_automatic_input = previous.pending_automatic_input
             self.unresolved_automatic_groups = previous.unresolved_automatic_groups
             self.last_consumed_automatic_final_id = (
@@ -550,8 +562,18 @@ class Dialog(StreamComponent):
             ):
                 self.handle_automatic_final(chunk, image_url_of(chunk))
             else:
+                text = str(chunk.payload["text"]).strip()
+                if self.defers_speech_started_interrupt:
+                    if not text and chunk.payload.get("overlap_gate_rejected"):
+                        return
+                    elif text and self.reply is not None:
+                        self.interrupt_reply()
+                    else:
+                        pass
+                else:
+                    pass
                 self.queue_input(
-                    str(chunk.payload["text"]).strip(),
+                    text,
                     chunk_language(chunk),
                     image_url_of(chunk),
                 )
@@ -616,6 +638,16 @@ class Dialog(StreamComponent):
                     )
                 )
                 self.end_reply(len(self.messages) - 1, reply, self.reply_style_starts)
+        elif (
+            control_type(chunk) == INTERRUPT
+            and chunk.payload.get("early_overlap_interrupt")
+        ):
+            if self.reply is not None and (
+                chunk.turn is None or chunk.turn == self.reply_turn
+            ):
+                self.interrupt_reply()
+            else:
+                pass
         elif control_type(chunk) == SPEECH_STARTED:
             if self.tentative_barge_in and SPEECH_ID in chunk.payload:
                 if chunk.payload[SPEECH_ID] > self.last_consumed_automatic_final_id:
@@ -624,6 +656,8 @@ class Dialog(StreamComponent):
                     )
                 else:
                     pass
+            elif self.defers_speech_started_interrupt:
+                pass
             else:
                 self.is_user_speaking = True
                 if self.reply is not None:

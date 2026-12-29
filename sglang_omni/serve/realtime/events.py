@@ -34,6 +34,7 @@ class SemanticVADEagerness(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    CALIBRATED = "calibrated"
     AUTO = "auto"
 
 

@@ -81,6 +81,7 @@ from sglang_omni.models.streaming_cascade.speaker_transcription import (
 from sglang_omni.models.streaming_cascade.synthesizers import OpenAISpeechSynthesizer
 from sglang_omni.models.vad.node import vad_stage
 from sglang_omni.models.vad.session import boundary_chunk
+from sglang_omni.pipeline.tentative_barge_in import TentativeBargeInPolicy
 from sglang_omni.proto import StagePayload
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import (
@@ -5316,3 +5317,84 @@ def test_node_stages_admit_max_sessions_and_refuse_the_next(flags, admitted):
     finally:
         for session in sessions:
             dialog.close_session(session, dialog.open_sessions[session])
+
+
+def test_nonblocking_overlap_policy_omits_yield_and_resume_while_interrupting_on_nonempty_final() -> (
+    None
+):
+    policy = TentativeBargeInPolicy(nonblocking_overlap=True)
+
+    started = policy.speech_started(
+        speech_id=1, active_reply_turn=1, reply_origin_group_id=None
+    )
+    empty_final = policy.transcript_final(
+        speech_ids=[1], text="", active_reply_turn=1, reply_origin_group_id=None
+    )
+    started_next = policy.speech_started(
+        speech_id=2, active_reply_turn=1, reply_origin_group_id=None
+    )
+    nonempty_final = policy.transcript_final(
+        speech_ids=[2],
+        text="Hold on",
+        active_reply_turn=1,
+        reply_origin_group_id=None,
+    )
+
+    assert started is not None and started.output_control is None, (
+        "nonblocking_overlap must not emit YIELD_OUTPUT on speech_started"
+    )
+    assert empty_final is not None and empty_final.output_control is None, (
+        "nonblocking_overlap must not emit a spurious RESUME_OUTPUT when no YIELD_OUTPUT was sent"
+    )
+    assert started_next is not None and started_next.output_control is None, (
+        "nonblocking_overlap must keep playback flowing until a transcript is confirmed"
+    )
+    assert (
+        nonempty_final is not None
+        and nonempty_final.output_control is not None
+        and nonempty_final.output_control.command == INTERRUPT
+    ), "nonblocking_overlap must still emit INTERRUPT when a non-empty final transcript arrives"
+
+
+def test_default_tentative_barge_in_keeps_symmetric_yield_and_resume_on_empty_final() -> (
+    None
+):
+    policy = TentativeBargeInPolicy(nonblocking_overlap=False)
+
+    started = policy.speech_started(
+        speech_id=1, active_reply_turn=1, reply_origin_group_id=None
+    )
+    empty_final = policy.transcript_final(
+        speech_ids=[1], text="", active_reply_turn=1, reply_origin_group_id=None
+    )
+
+    assert (
+        started is not None
+        and started.output_control is not None
+        and started.output_control.command == YIELD_OUTPUT
+    ), "default tentative barge-in must still emit YIELD_OUTPUT on speech_started"
+    assert (
+        empty_final is not None
+        and empty_final.output_control is not None
+        and empty_final.output_control.command == RESUME_OUTPUT
+    ), "default tentative barge-in must emit RESUME_OUTPUT after yielding when final text is empty"
+
+
+def test_streaming_cascade_pipeline_config_propagates_nonblocking_overlap_to_sources() -> (
+    None
+):
+    default_config = profile_config("qwen3-asr-qwen3-tts-base-clone")
+    nonblocking_config = default_config.model_copy(
+        update={"nonblocking_overlap": True}
+    )
+
+    default_sources = default_config.session_graph().tentative_barge_in_sources
+    nonblocking_sources = nonblocking_config.session_graph().tentative_barge_in_sources
+
+    assert default_sources is not None and default_sources.nonblocking_overlap is False, (
+        "nonblocking_overlap must default to False"
+    )
+    assert (
+        nonblocking_sources is not None
+        and nonblocking_sources.nonblocking_overlap is True
+    ), "configured nonblocking_overlap=True must propagate into TentativeBargeInSources"

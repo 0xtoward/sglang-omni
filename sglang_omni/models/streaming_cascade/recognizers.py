@@ -12,7 +12,7 @@ from typing import ClassVar, Literal
 from urllib.parse import urlencode
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -28,6 +28,7 @@ from sglang_omni.models.streaming_cascade.base import (
     StreamComponent,
     audio_bytes,
     bearer_headers,
+    control_chunk,
     early_transcript_chunk,
     early_transcript_withdrawn_chunk,
     iterate,
@@ -38,6 +39,11 @@ from sglang_omni.models.streaming_cascade.base import (
     with_language,
 )
 from sglang_omni.models.streaming_cascade.generators import ChatEvent, ChatExtraBody
+from sglang_omni.models.streaming_cascade.overlap_gate import (
+    OverlapGateConfig,
+    OverlapGateSession,
+    extract_voiced_pcm,
+)
 from sglang_omni.proto.session import TimedChunk
 from sglang_omni.proto.streams import (
     IMAGE_FRAME,
@@ -46,9 +52,15 @@ from sglang_omni.proto.streams import (
     SPEECH_PAUSED,
     SPEECH_RESUMED,
     SPEECH_STARTED,
+    INTERRUPT,
+    REPLY_RETIRED,
     SPEECH_STOPPED,
     TENTATIVE_BARGE_IN_SPEECH_IDS,
+    TEXT_DELTA,
     TRANSCRIPT_FORMAT,
+    TURN_DONE,
+    TURN_EMPTY,
+    TURN_INTERRUPTED,
     control_type,
 )
 from sglang_omni.scheduling.session import ChunkEmitter
@@ -313,11 +325,27 @@ class OpenAITranscriptionRecognizerConfig(ComponentConfig):
     response_format: Literal["json", "verbose_json"] = "verbose_json"
     api_key_env: str = "OPENAI_API_KEY"
     turn_end_judge: TurnEndJudgeConfig | None = None
+    overlap_gate: OverlapGateConfig | None = None
+    return_no_speech_prob: bool = False
+
+    @model_validator(mode="after")
+    def enable_no_speech_prob_for_overlap_gate(
+        self,
+    ) -> "OpenAITranscriptionRecognizerConfig":
+        if (
+            self.overlap_gate is not None
+            and self.overlap_gate.no_speech_threshold is not None
+        ):
+            self.return_no_speech_prob = True
+        else:
+            pass
+        return self
 
 
 class TranscriptionResult(BaseModel):
     text: str
     language: str | None = None
+    sglext: dict[str, object] | None = None
 
 
 @dataclass(kw_only=True)
@@ -347,13 +375,19 @@ async def request_transcription(
     *,
     language: str | None,
     response_format: Literal["json", "verbose_json"],
+    return_no_speech_prob: bool = False,
 ) -> httpx.Response:
     """POST signed 16-bit PCM as a WAV file to the /audio/transcriptions endpoint of the OpenAI-compatible service at base_url."""
+    form_data = with_language(
+        {"model": model, "response_format": response_format}, language
+    )
+    if return_no_speech_prob:
+        form_data["return_no_speech_prob"] = "true"
+    else:
+        pass
     return await client.post(
         f"{base_url.rstrip('/')}/audio/transcriptions",
-        data=with_language(
-            {"model": model, "response_format": response_format}, language
-        ),
+        data=form_data,
         files={"file": ("audio.wav", pcm16_wav(pcm16, sample_rate_hz), "audio/wav")},
     )
 
@@ -412,12 +446,57 @@ class OpenAITranscriptionRecognizer(UtteranceRecognizer):
             )
         )
         self.emit: ChunkEmitter | None = None
+        self.overlap_gate = (
+            OverlapGateSession(config.overlap_gate)
+            if config.overlap_gate is not None
+            else None
+        )
+
+    def adopt(self, previous: StreamComponent) -> None:
+        super().adopt(previous)
+        if (
+            isinstance(previous, OpenAITranscriptionRecognizer)
+            and self.overlap_gate is not None
+            and previous.overlap_gate is not None
+        ):
+            self.overlap_gate.adopt(previous.overlap_gate)
+        else:
+            pass
+
+    def state_bytes(self) -> int:
+        return super().state_bytes() + (
+            self.overlap_gate.state_bytes() if self.overlap_gate is not None else 0
+        )
+
+    async def filter_feedback(
+        self, inputs: AsyncIterator[TimedChunk]
+    ) -> AsyncIterator[TimedChunk]:
+        async for chunk in inputs:
+            if chunk.format == TEXT_DELTA:
+                if self.overlap_gate is not None:
+                    self.overlap_gate.note_reply_delta(
+                        chunk.turn, str(chunk.payload.get("text", ""))
+                    )
+                else:
+                    pass
+            elif control_type(chunk) in (
+                REPLY_RETIRED,
+                TURN_DONE,
+                TURN_EMPTY,
+                TURN_INTERRUPTED,
+            ):
+                if self.overlap_gate is not None:
+                    self.overlap_gate.note_reply_end(chunk.turn)
+                else:
+                    pass
+            else:
+                yield chunk
 
     async def process(
         self, inputs: AsyncIterator[TimedChunk], emit: ChunkEmitter
     ) -> None:
         self.emit = emit
-        await super().process(inputs, emit)
+        await super().process(self.filter_feedback(inputs), emit)
 
     async def utterance(
         self, audio: AsyncIterator[TimedChunk]
@@ -426,6 +505,104 @@ class OpenAITranscriptionRecognizer(UtteranceRecognizer):
         early: PauseWork | None = None
         early_image: bytes | None = None
         stopped_by_vad = False
+        active_probe_task: asyncio.Task[None] | None = None
+        next_probe_index = 0
+        early_probe_stopped = False
+        probe_generation = 0
+        utterance_closed = False
+        previous_probe_text = ""
+        ns_stop_streak = 0
+        human_stop_streak = 0
+        probe_schedule_ms = (
+            self.config.overlap_gate.early_probe_voiced_ms
+            if self.config.overlap_gate is not None
+            else ()
+        )
+
+        async def run_early_interrupt_probe(
+            snapshot_pcm: bytes, target_turn: int, stage: int, generation: int
+        ) -> None:
+            nonlocal early_probe_stopped, previous_probe_text, ns_stop_streak, human_stop_streak
+            assert self.overlap_gate is not None and self.emit is not None
+            if (
+                utterance_closed
+                or early_probe_stopped
+                or generation != probe_generation
+                or self.overlap_gate.active_reply_turn != target_turn
+            ):
+                return
+            else:
+                pass
+            try:
+                probe_result = await self.transcribe(snapshot_pcm)
+                no_speech_prob: float | None = None
+                if isinstance(probe_result.sglext, dict) and isinstance(
+                    probe_result.sglext.get("no_speech_prob"), (int, float)
+                ):
+                    no_speech_prob = float(probe_result.sglext["no_speech_prob"])
+                else:
+                    pass
+                stripped_probe = probe_result.text.strip()
+                if (
+                    stripped_probe
+                    and stripped_probe == previous_probe_text
+                    and (
+                        self.overlap_gate.config.no_speech_threshold is None
+                        or no_speech_prob is None
+                        or no_speech_prob < self.overlap_gate.config.no_speech_threshold
+                    )
+                ):
+                    return
+                else:
+                    previous_probe_text = stripped_probe
+                action, reason = await self.overlap_gate.evaluate_early_probe(
+                    snapshot_pcm, stripped_probe, no_speech_prob=no_speech_prob
+                )
+                logger.info(
+                    f"overlap_early_probe stage={stage} action={action} reason={reason} text_len={len(stripped_probe)}"
+                )
+                if action == "stop_sv":
+                    early_probe_stopped = True
+                elif action == "stop_ns":
+                    ns_stop_streak += 1
+                    human_stop_streak = 0
+                    if ns_stop_streak >= self.overlap_gate.config.early_stop_streak:
+                        early_probe_stopped = True
+                    else:
+                        pass
+                elif action == "stop_h":
+                    human_stop_streak += 1
+                    ns_stop_streak = 0
+                    if human_stop_streak >= self.overlap_gate.config.early_stop_streak:
+                        early_probe_stopped = True
+                    else:
+                        pass
+                elif action == "cut":
+                    ns_stop_streak = 0
+                    human_stop_streak = 0
+                    if (
+                        not utterance_closed
+                        and generation == probe_generation
+                        and self.overlap_gate.active_reply_turn == target_turn
+                    ):
+                        early_probe_stopped = True
+                        self.emit(
+                            control_chunk(
+                                INTERRUPT,
+                                turn=target_turn,
+                                early_overlap_interrupt=True,
+                            )
+                        )
+                    else:
+                        pass
+                else:
+                    ns_stop_streak = 0
+                    human_stop_streak = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(f"early interrupt probe skipped: {exc!r}")
+
         try:
             async for chunk in audio:
                 if control_type(chunk) == SPEECH_PAUSED and pcm:
@@ -464,29 +641,110 @@ class OpenAITranscriptionRecognizer(UtteranceRecognizer):
                     early = None
                 elif control_type(chunk) == SPEECH_STOPPED:
                     stopped_by_vad = True
+                    utterance_closed = True
+                    if active_probe_task is not None and not active_probe_task.done():
+                        active_probe_task.cancel()
+                    else:
+                        pass
                 else:
                     pcm.extend(audio_bytes(chunk))
+                    if (
+                        not utterance_closed
+                        and not early_probe_stopped
+                        and self.overlap_gate is not None
+                        and self.overlap_gate.turn_count >= 1
+                        and self.overlap_gate.active_reply_turn is not None
+                        and next_probe_index < len(probe_schedule_ms)
+                        and (active_probe_task is None or active_probe_task.done())
+                    ):
+                        target_ms = probe_schedule_ms[next_probe_index]
+                        min_bytes = (
+                            target_ms * SESSION_INPUT_SAMPLE_RATE_HZ * 2 // 1000
+                        )
+                        if len(pcm) >= min_bytes:
+                            _, voiced_seconds, _ = extract_voiced_pcm(bytes(pcm))
+                            if voiced_seconds * 1000.0 >= float(target_ms):
+                                stage = next_probe_index + 1
+                                next_probe_index += 1
+                                probe_generation += 1
+                                active_probe_task = asyncio.create_task(
+                                    run_early_interrupt_probe(
+                                        bytes(pcm),
+                                        self.overlap_gate.active_reply_turn,
+                                        stage,
+                                        probe_generation,
+                                    )
+                                )
+                            else:
+                                pass
+                        else:
+                            pass
+                    else:
+                        pass
             if not pcm:
                 yield transcript_chunk("", True)
                 return
             else:
                 pass
-            result = (
+            early_result = (
                 await early.transcript if early is not None and stopped_by_vad else None
             )
-            if result is None:
+            used_early_transcript = early_result is not None
+            if early_result is None:
                 image = None
                 result = await self.transcribe(bytes(pcm))
             else:
                 image = early_image
+                result = early_result
         finally:
+            utterance_closed = True
+            if active_probe_task is not None and not active_probe_task.done():
+                active_probe_task.cancel()
+            else:
+                pass
             await discard(early)
-        final = transcript_chunk(result.text.strip(), True, result.language or None)
-        yield (
-            final
-            if image is None
-            else replace(final, payload={**final.payload, "image": image})
-        )
+        text_out = result.text.strip()
+        overlap_rejected = False
+        no_speech_prob: float | None = None
+        if isinstance(result.sglext, dict) and isinstance(
+            result.sglext.get("no_speech_prob"), (int, float)
+        ):
+            no_speech_prob = float(result.sglext["no_speech_prob"])
+        else:
+            pass
+        if self.overlap_gate is not None and (text_out or no_speech_prob is not None):
+            accept, reason, gate_ms = await self.overlap_gate.should_accept(
+                bytes(pcm),
+                text_out,
+                no_speech_prob=no_speech_prob,
+            )
+            logger.info(
+                f"overlap_gate decision accept={accept} reason={reason} latency_ms={gate_ms:.1f} text_len={len(text_out)}"
+            )
+            if not accept:
+                text_out = ""
+                overlap_rejected = True
+            else:
+                pass
+        else:
+            pass
+        if overlap_rejected and used_early_transcript:
+            assert self.emit is not None
+            # note (0xtoward): withdraw any speculative early transcript sent at SPEECH_PAUSED so dialog cancels prefetched generation.
+            self.emit(early_transcript_withdrawn_chunk())
+        else:
+            pass
+        final = transcript_chunk(text_out, True, result.language or None)
+        payload = dict(final.payload)
+        if image is not None:
+            payload["image"] = image
+        else:
+            pass
+        if overlap_rejected:
+            payload["overlap_gate_rejected"] = True
+        else:
+            pass
+        yield final if payload == final.payload else replace(final, payload=payload)
 
     async def transcribe(self, pcm: bytes) -> TranscriptionResult:
         response = await request_transcription(
@@ -497,6 +755,7 @@ class OpenAITranscriptionRecognizer(UtteranceRecognizer):
             SESSION_INPUT_SAMPLE_RATE_HZ,
             language=self.config.language or None,
             response_format=self.config.response_format,
+            return_no_speech_prob=self.config.return_no_speech_prob,
         )
         response.raise_for_status()
         return TranscriptionResult.model_validate(response.json())
@@ -590,6 +849,10 @@ class OpenAITranscriptionRecognizer(UtteranceRecognizer):
         await self.client.aclose()
         if self.judge_client is not None:
             await self.judge_client.aclose()
+        else:
+            pass
+        if self.overlap_gate is not None:
+            await self.overlap_gate.close()
         else:
             pass
 

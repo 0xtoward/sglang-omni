@@ -181,12 +181,25 @@ COMPONENTS.register(
     optional=frozenset({IMAGE_FRAME}),
     probe=probe_realtime_service,
 )
+def openai_transcription_optional_formats(
+    config: ComponentConfig,
+) -> frozenset[str]:
+    if (
+        isinstance(config, OpenAITranscriptionRecognizerConfig)
+        and config.overlap_gate is not None
+        and bool(config.overlap_gate.early_probe_voiced_ms)
+    ):
+        return frozenset({IMAGE_FRAME})
+    else:
+        return frozenset({IMAGE_FRAME, TEXT_DELTA})
+
+
 COMPONENTS.register(
     OpenAITranscriptionRecognizerConfig,
     OpenAITranscriptionRecognizer,
-    consumes=UTTERANCE_RECOGNIZER_INPUTS,
-    produces=frozenset({TRANSCRIPT_FORMAT}),
-    optional=frozenset({IMAGE_FRAME}),
+    consumes=UTTERANCE_RECOGNIZER_INPUTS | {TEXT_DELTA},
+    produces=frozenset({TRANSCRIPT_FORMAT, SESSION_CONTROL}),
+    optional=openai_transcription_optional_formats,
     probe=probe_openai_service,
 )
 COMPONENTS.register(
