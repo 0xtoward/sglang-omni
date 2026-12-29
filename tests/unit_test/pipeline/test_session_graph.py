@@ -1674,6 +1674,49 @@ async def test_session_open_resolves_opt_in_and_rejects_unsupported_modes(
         )
 
 
+@pytest.mark.asyncio
+async def test_session_open_passes_nonblocking_overlap_to_tentative_barge_in_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = (
+        Path(__file__).resolve().parents[3]
+        / "examples/streaming_cascade/profiles/qwen3-asr-qwen3-tts-vivian/launch.yaml"
+    )
+    config = StreamingCascadePipelineConfig.model_validate(
+        yaml.safe_load(profile.read_text())
+    ).model_copy(update={"nonblocking_overlap": True})
+    runner = NodeOutputsRunner([], config.tentative_barge_in_sources_resolver())
+    graph = config.session_graph()
+
+    async def open_nodes(
+        request: OmniRequest,
+        opened_graph: object,
+        limits: object,
+        session_id: str,
+    ) -> dict[str, SessionIdentity]:
+        return {
+            name: SessionIdentity(f"{session_id}:{name}")
+            for name in opened_graph.nodes  # type: ignore[attr-defined]
+        }
+
+    monkeypatch.setattr(runner, "open_graph_nodes", open_nodes)
+    monkeypatch.setattr(runner, "start_graph_tasks", lambda opened_graph: None)
+
+    identity = await runner.open_graph(
+        OmniRequest(None),
+        graph=graph,
+        limits=None,
+        session_id="nonblocking-overlap",
+        tentative_barge_in=True,
+    )
+    runtime = runner.graphs[identity.id]
+
+    assert (
+        runtime.tentative_barge_in_policy is not None
+        and runtime.tentative_barge_in_policy.nonblocking_overlap is True
+    ), "SessionGraphRunner must propagate nonblocking_overlap into TentativeBargeInPolicy"
+
+
 def automatic_final(
     speech_ids: list[int],
     text: str,

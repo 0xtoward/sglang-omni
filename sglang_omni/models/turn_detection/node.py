@@ -40,7 +40,8 @@ class TurnDetectionFactoryArgs(FactoryArgs):
 
     model_path: str = SMART_TURN_MODEL_REPO
     "The Smart Turn ONNX file, its directory, or the Hugging Face repository holding it."
-    eagerness: Literal["low", "medium", "high"] = "medium"
+    eagerness: Literal["low", "medium", "high", "calibrated"] = "medium"
+    upgrade_server_vad_to_semantic: bool = False
     threshold: float | None = Field(default=None, ge=0, le=1)
     prefix_padding_ms: int | None = Field(default=None, ge=0)
     silence_duration_ms: int | None = Field(default=800, ge=0)

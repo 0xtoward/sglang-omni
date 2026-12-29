@@ -49,6 +49,9 @@ from sglang_omni.models.streaming_cascade.base import ComponentConfig
 from sglang_omni.models.streaming_cascade.components import COMPONENTS
 from sglang_omni.models.streaming_cascade.dialog import DialogConfig
 from sglang_omni.models.streaming_cascade.generators import OpenAIChatGeneratorConfig
+from sglang_omni.models.streaming_cascade.recognizers import (
+    OpenAITranscriptionRecognizerConfig,
+)
 from sglang_omni.models.streaming_cascade.synthesizers import (
     OpenAISpeechSynthesizerConfig,
 )
@@ -301,6 +304,7 @@ class ComponentGraphConfig(BaseModel):
         self.check_progress()
         self.check_delivery()
         self.check_languages()
+        self.check_overlap_gate()
         return self
 
     def check_names(self) -> None:
@@ -541,6 +545,86 @@ class ComponentGraphConfig(BaseModel):
             if AUDIO_FORMATS & set(self.publish.get(other.name, ()))
             and SESSION_CONTROL in node.edges().get(other.name, frozenset())
         ]
+
+    def check_overlap_gate(self) -> None:
+        """Validate reply-end and early-interrupt wiring for overlap_gate recognizers."""
+        published_enders = {
+            name
+            for name, formats in self.publish.items()
+            if SESSION_CONTROL in formats and self.node(name).ends_turns
+        }
+        unpublished_enders = {
+            node.name
+            for node in self.nodes
+            if node.ends_turns and node.name not in published_enders
+        }
+        openers = {node.name for node in self.nodes if node.opens_turns}
+        for node in self.nodes:
+            if (
+                isinstance(node.component, OpenAITranscriptionRecognizerConfig)
+                and node.component.overlap_gate is not None
+            ):
+                edges = node.edges()
+                reads_text = any(TEXT_DELTA in formats for formats in edges.values())
+                if reads_text:
+                    reads_published_ender = any(
+                        source in published_enders and SESSION_CONTROL in formats
+                        for source, formats in edges.items()
+                    )
+                    reads_unpublished_ender = sorted(
+                        source
+                        for source, formats in edges.items()
+                        if source in unpublished_enders and SESSION_CONTROL in formats
+                    )
+                    reads_opener = not openers or any(
+                        source in openers and SESSION_CONTROL in formats
+                        for source, formats in edges.items()
+                    )
+                    if reads_unpublished_ender:
+                        raise ValueError(
+                            f"node {node.name!r} reads {SESSION_CONTROL} from unpublished turn ender {reads_unpublished_ender}, which would clear active_reply_turn before reply playback finishes"
+                        )
+                    elif not reads_published_ender:
+                        raise ValueError(
+                            f"node {node.name!r} reads {TEXT_DELTA} for overlap_gate and must read {SESSION_CONTROL} from published turn ender {sorted(published_enders)}"
+                        )
+                    elif not reads_opener:
+                        raise ValueError(
+                            f"node {node.name!r} reads {TEXT_DELTA} for overlap_gate and must read {SESSION_CONTROL} from turn opener {sorted(openers)}"
+                        )
+                    else:
+                        pass
+                else:
+                    pass
+                if node.component.overlap_gate.early_probe_voiced_ms:
+                    for opener_name in sorted(openers):
+                        opener = self.node(opener_name)
+                        opener_reads_transcript = (
+                            TRANSCRIPT_FORMAT
+                            in opener.edges().get(node.name, frozenset())
+                        )
+                        if opener_reads_transcript:
+                            opener_gets_interrupt = (
+                                SESSION_CONTROL
+                                in opener.edges().get(node.name, frozenset())
+                                or any(
+                                    edge.source == node.name
+                                    and edge.event == INTERRUPT
+                                    for edge in opener.controls
+                                )
+                            )
+                            if not opener_gets_interrupt:
+                                raise ValueError(
+                                    f"node {opener_name!r} must read {node.name}:{SESSION_CONTROL} or a {node.name}:{INTERRUPT} control edge for overlap_gate early interrupts"
+                                )
+                            else:
+                                pass
+                        else:
+                            pass
+                else:
+                    pass
+            else:
+                pass
 
     def check_languages(self) -> None:
         """A dialog's language is one every speech node with language="auto" takes, since that node may send it as a sentence's language tag and a tag its service does not take fails the session."""
@@ -788,6 +872,7 @@ class StreamingCascadePipelineConfig(AudioSessionPipelineConfig):
     timeout_s: float = Field(default=120, gt=0, allow_inf_nan=False)
     max_sessions: int = Field(default=NODE_STAGE_MAX_OPEN_SESSIONS, ge=1)
     "Sessions that every component node, the VAD node and the turn detection node hold at once; a session beyond them is refused when it opens."
+    nonblocking_overlap: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -1051,7 +1136,10 @@ class StreamingCascadePipelineConfig(AudioSessionPipelineConfig):
             admission_candidates[0] if len(admission_candidates) == 1 else None
         )
         return TentativeBargeInSources(
-            boundary_source, transcript_source, admission_target
+            boundary_source,
+            transcript_source,
+            admission_target,
+            nonblocking_overlap=self.nonblocking_overlap,
         )
 
     def tentative_barge_in_sources_resolver(

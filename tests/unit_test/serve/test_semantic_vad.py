@@ -79,13 +79,25 @@ def test_medium_eagerness_uses_confidence_windows(
 
 @pytest.mark.parametrize(
     ("eagerness", "probability", "required_silence_ms"),
-    [("high", 0.85, 320), ("medium", 0.85, 2000), ("low", 0.95, 1200)],
+    [
+        ("high", 0.85, 320),
+        ("medium", 0.85, 2000),
+        ("low", 0.95, 1200),
+        ("calibrated", 0.90, 220),
+        ("calibrated", 0.70, 380),
+        ("calibrated", 0.40, 1500),
+    ],
 )
 def test_eagerness_presets_keep_their_existing_thresholds(
     eagerness: str, probability: float, required_silence_ms: int
 ) -> None:
     policy = SemanticVADConfig.from_eagerness(eagerness)
-    assert policy.required_silence_ms(probability) == required_silence_ms
+
+    actual_ms = policy.required_silence_ms(probability)
+
+    assert (
+        actual_ms == required_silence_ms
+    ), f"{eagerness} at p={probability} must require {required_silence_ms} ms"
 
 
 def test_resumed_speech_discards_pause_decision():

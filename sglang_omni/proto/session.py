@@ -96,6 +96,7 @@ class TentativeBargeInSources:
     speech_boundary_source: str
     transcript_source: str
     reply_admission_target: str | None = None
+    nonblocking_overlap: bool = False
 
 
 class TentativeBargeInContext(TypedDict):

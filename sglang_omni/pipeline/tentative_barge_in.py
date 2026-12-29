@@ -28,6 +28,7 @@ class TentativeSpeechGroup:
     group_id: int
     pending_speech_ids: set[int] = field(default_factory=set)
     reply_turn: int | None = None
+    yielded_reply_turn: int | None = None
     has_nonempty_final: bool = False
 
 
@@ -39,6 +40,7 @@ class TentativeBargeInPolicy:
     latest_confirmed_group_id: int | None = None
     latest_started_speech_id: int = 0
     latest_final_speech_id: int = 0
+    nonblocking_overlap: bool = False
 
     def speech_started(
         self,
@@ -127,7 +129,7 @@ class TentativeBargeInPolicy:
         if (
             is_complete
             and not group.has_nonempty_final
-            and group.reply_turn == active_reply_turn
+            and group.yielded_reply_turn == active_reply_turn
             and active_reply_turn is not None
             and not has_newer_confirmed_group
         ):
@@ -182,6 +184,10 @@ class TentativeBargeInPolicy:
                 self.current_group.reply_turn = None
             else:
                 pass
+            if self.current_group.yielded_reply_turn == reply_turn:
+                self.current_group.yielded_reply_turn = None
+            else:
+                pass
         else:
             pass
 
@@ -199,7 +205,13 @@ class TentativeBargeInPolicy:
             return None
         else:
             group.reply_turn = reply_turn
-            return INTERRUPT if group.has_nonempty_final else YIELD_OUTPUT
+            if group.has_nonempty_final:
+                return INTERRUPT
+            elif self.nonblocking_overlap:
+                return None
+            else:
+                group.yielded_reply_turn = reply_turn
+                return YIELD_OUTPUT
 
     @staticmethod
     def reply_is_older(group_id: int, reply_origin_group: int | None) -> bool:

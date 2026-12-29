@@ -39,7 +39,10 @@ from sglang_omni.models.turn_detection.node import (
     TurnDetectionStageConfig,
     turn_detection_stage,
 )
-from sglang_omni.models.turn_detection.session import TurnDetectionHooks
+from sglang_omni.models.turn_detection.session import (
+    TurnDetectionHooks,
+    turn_detection_policy,
+)
 from sglang_omni.models.turn_detection.session import (
     create_scheduler as create_turn_scheduler,
 )
@@ -1802,3 +1805,199 @@ async def test_session_graph_delivers_resumed_pcm_to_second_recognizer_and_dialo
             (2, expected_first_utterance + resumed_speech, [1]),
         ]
         await coordinator.close_session(identity)
+
+
+def test_turn_detection_policy_upgrades_server_vad_to_calibrated_semantic_vad() -> None:
+    settings = {"turn_detection": {"type": SERVER_VAD, "silence_duration_ms": 500}}
+
+    kept_mode, kept_policy = turn_detection_policy(
+        None,
+        None,
+        "calibrated",
+        settings,
+        upgrade_server_vad_to_semantic=False,
+    )
+    upgraded_mode, upgraded_policy = turn_detection_policy(
+        None,
+        None,
+        "calibrated",
+        settings,
+        upgrade_server_vad_to_semantic=True,
+    )
+
+    assert kept_mode == SERVER_VAD, "default policy must preserve server_vad"
+    assert kept_policy is None, "server_vad must not attach a semantic policy"
+    assert upgraded_mode == SEMANTIC_VAD, "upgrade flag must switch server_vad to semantic_vad"
+    assert upgraded_policy == SemanticVADConfig.from_eagerness(
+        "calibrated"
+    ), "upgraded policy must use the configured calibrated eagerness"
+
+
+def test_upgraded_server_vad_keeps_candidate_pause_and_stops_at_calibrated_deadline() -> (
+    None
+):
+    server_vad_settings = {
+        "turn_detection": {"type": SERVER_VAD, "silence_duration_ms": 500}
+    }
+    hooks = TurnDetectionHooks(
+        FakeEndOfTurn([0.90]),
+        "calibrated",
+        vad_config=VADConfig(
+            prefix_padding_ms=0,
+            silence_duration_ms=160,
+            background_margin_db=None,
+        ),
+        upgrade_server_vad_to_semantic=True,
+    )
+    identity = SessionIdentity("upgraded-server-vad")
+    outputs: list[TimedChunk] = []
+    context = SessionContext(
+        session_identity=identity,
+        cancelled=threading.Event(),
+        emit=outputs.append,
+    )
+    hooks.open(identity, OmniRequest(None, params=server_vad_settings))
+    session = hooks.sessions[identity]
+    opened_silence_ms = session.detector_session.detector.config.silence_duration_ms
+
+    hooks.configure(session, server_vad_settings)
+    configured_silence_ms = session.detector_session.detector.config.silence_duration_ms
+    audio_pcm = pcm_frames([True] * 29 + [False] * 7)
+    audio_chunk = TimedChunk(
+        AUDIO,
+        0.0,
+        len(audio_pcm) // 2 * 1000 / SAMPLE_RATE_HZ,
+        0,
+        audio_pcm,
+        format=PCM16,
+    )
+    hooks.append(
+        audio_chunk,
+        StagePayload(request_id="req", request=OmniRequest(None), data={}),
+        context,
+    )
+    boundaries = [
+        (control_type(chunk), chunk.payload["t_ms"])
+        for chunk in outputs
+        if control_type(chunk) in (SPEECH_STARTED, SPEECH_STOPPED)
+    ]
+
+    assert (
+        opened_silence_ms == 160
+    ), "upgraded server_vad open must keep the 160ms semantic candidate window"
+    assert (
+        configured_silence_ms == 160
+    ), "upgraded server_vad configure must keep the 160ms semantic candidate window"
+    assert boundaries == [
+        (SPEECH_STARTED, 0.0),
+        (SPEECH_STOPPED, 928.0),
+    ], "calibrated EOU=0.90 must end after 224ms silence instead of waiting 500ms"
+
+
+def test_factory_default_silence_duration_caps_semantic_candidate_pause_to_policy() -> (
+    None
+):
+    hooks = TurnDetectionHooks(
+        FakeEndOfTurn([0.90]),
+        "calibrated",
+        vad_config=VADConfig(
+            prefix_padding_ms=0,
+            silence_duration_ms=800,
+            background_margin_db=None,
+        ),
+        upgrade_server_vad_to_semantic=True,
+    )
+    identity = SessionIdentity("factory-default-800ms")
+    outputs: list[TimedChunk] = []
+    context = SessionContext(
+        session_identity=identity,
+        cancelled=threading.Event(),
+        emit=outputs.append,
+    )
+    hooks.open(
+        identity,
+        OmniRequest(
+            None,
+            params={"turn_detection": {"type": SERVER_VAD, "silence_duration_ms": 500}},
+        ),
+    )
+    session = hooks.sessions[identity]
+    effective_silence_ms = session.detector_session.detector.config.silence_duration_ms
+
+    audio_pcm = pcm_frames([True] * 29 + [False] * 7)
+    audio_chunk = TimedChunk(
+        AUDIO,
+        0.0,
+        len(audio_pcm) // 2 * 1000 / SAMPLE_RATE_HZ,
+        0,
+        audio_pcm,
+        format=PCM16,
+    )
+    hooks.append(
+        audio_chunk,
+        StagePayload(request_id="req", request=OmniRequest(None), data={}),
+        context,
+    )
+    boundaries = [
+        (control_type(chunk), chunk.payload["t_ms"])
+        for chunk in outputs
+        if control_type(chunk) in (SPEECH_STARTED, SPEECH_STOPPED)
+    ]
+
+    assert (
+        effective_silence_ms == SemanticVADConfig.from_eagerness("calibrated").candidate_pause_ms
+    ), "semantic mode must cap the 800ms factory default to policy.candidate_pause_ms"
+    assert boundaries == [
+        (SPEECH_STARTED, 0.0),
+        (SPEECH_STOPPED, 928.0),
+    ], "factory default silence_duration_ms=800 must still end at 224ms under calibrated EOU=0.90"
+
+
+def test_non_upgraded_semantic_vad_preserves_configured_silence_duration() -> None:
+    hooks = TurnDetectionHooks(
+        FakeEndOfTurn([0.90]),
+        "medium",
+        vad_config=VADConfig(
+            prefix_padding_ms=0,
+            silence_duration_ms=800,
+            background_margin_db=None,
+        ),
+        upgrade_server_vad_to_semantic=False,
+    )
+    identity = SessionIdentity("non-upgraded-semantic-vad")
+
+    hooks.open(
+        identity,
+        OmniRequest(
+            None,
+            params={"turn_detection": {"type": SEMANTIC_VAD, "eagerness": "medium"}},
+        ),
+    )
+    session = hooks.sessions[identity]
+    medium_silence_ms = session.detector_session.detector.config.silence_duration_ms
+    hooks.configure(
+        session, {"turn_detection": {"type": SEMANTIC_VAD, "eagerness": "high"}}
+    )
+    high_silence_ms = session.detector_session.detector.config.silence_duration_ms
+    hooks.configure(
+        session, {"turn_detection": {"type": SEMANTIC_VAD, "eagerness": "calibrated"}}
+    )
+    calibrated_silence_ms = session.detector_session.detector.config.silence_duration_ms
+    hooks.configure(
+        session, {"turn_detection": {"type": SEMANTIC_VAD, "eagerness": "medium"}}
+    )
+    restored_silence_ms = session.detector_session.detector.config.silence_duration_ms
+
+    assert (
+        medium_silence_ms == 800
+    ), "non-upgraded medium semantic_vad must preserve the 800ms factory silence_duration_ms"
+    assert (
+        high_silence_ms == 800
+    ), "non-upgraded high semantic_vad must preserve the 800ms factory silence_duration_ms"
+    assert (
+        calibrated_silence_ms
+        == SemanticVADConfig.from_eagerness("calibrated").candidate_pause_ms
+    ), "calibrated eagerness must cap the candidate pause window to policy.candidate_pause_ms"
+    assert (
+        restored_silence_ms == 800
+    ), "switching back from calibrated to medium must restore the 800ms factory silence_duration_ms"
